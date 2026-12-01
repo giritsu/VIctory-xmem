@@ -321,6 +321,33 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// Whether the PC's memory shared with the card is over 80 % of its budget
+/// (asked at most every 100 ms): see [`HostList::worn`].
+pub(crate) fn shared_memory_pressed() -> bool {
+    static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = now_ms();
+    let at = AT.load(Ordering::Relaxed);
+    if (at == 0 || now.saturating_sub(at) >= 100)
+        && AT
+            .compare_exchange(at, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        && let Some([_, _, budget, used]) = host().and_then(|h| h.video_memory())
+        && budget > 0
+    {
+        let pressed = used.saturating_mul(100) / budget >= 80;
+        if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
+            tracing::info!(
+                used_mb = used >> 20,
+                budget_mb = budget >> 20,
+                pressed,
+                "the PC's memory shared with the card"
+            );
+        }
+    }
+    PRESSED.load(Ordering::Relaxed)
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -1199,6 +1226,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Resets since the list was made ([`HostList::worn`]).
+    resets: AtomicU32,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2163,6 +2192,11 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// The host copies this list's copies and resolves write, each with the
+    /// subresources as [`crate::texture::GpuWritten::record`] gave them:
+    /// told to the host copy once more when the list is submitted
+    /// (`HostList::note_gpu_written`).
+    copied_into: Vec<(std::sync::Arc<crate::resource::HostTexture>, u64)>,
     /// The indirect scratch buffer (`HostList::indirect_args`, by its
     /// interface pointer) that a clamp in this recording left readable as
     /// indirect arguments; 0 if none. It stays readable until the next
@@ -3534,6 +3568,7 @@ impl Host {
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                resets: AtomicU32::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -4603,6 +4638,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false, Ordering::Release);
+        self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             self.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -4666,6 +4702,24 @@ impl HostList {
             crate::copystat::C::ResetNs,
             started.elapsed().as_nanos() as u64,
         );
+    }
+
+    /// Whether this list has been reset often enough to be thrown away
+    /// rather than used again ([`crate::list`]'s pool).
+    pub(crate) fn worn(&self) -> bool {
+        static MOST: OnceLock<u32> = OnceLock::new();
+        let most = *MOST.get_or_init(|| {
+            std::env::var("VICTORY_LIST_RESETS_MOST")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(256)
+        });
+        let most = if shared_memory_pressed() {
+            most.min(8)
+        } else {
+            most
+        };
+        most != 0 && self.resets.load(Ordering::Relaxed) >= most
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -5774,6 +5828,32 @@ impl HostList {
             .push(Step::Host(Box::new(work), (from, from + len)));
     }
 
+    /// A copy or resolve this list records writes subresource `sub` (`None`:
+    /// every one) of title texture `resource` on the host. Its host copy
+    /// learns it at once, for the uploads asked for from here on
+    /// (`crate::texture::upload_from`), and once more when this list is
+    /// submitted, for the uploads of the lists submitted after it
+    /// (`crate::texture::PreludeUpload::finish_refresh`). The list holds the
+    /// host copy until it is reset, as it does every texture it names.
+    pub(crate) fn note_gpu_written(&self, resource: crate::object::This, sub: Option<u32>) {
+        if !crate::texture::keep_gpu_written() {
+            return;
+        }
+        let Some(copy) = crate::resource::made_copy(resource) else {
+            return;
+        };
+        let written = copy.gpu_written.record(sub);
+        if written == 0 {
+            return;
+        }
+        let mut deferred = self.deferred();
+        match deferred.copied_into.last_mut() {
+            // (A bake copies level after level into one texture.)
+            Some((last, mask)) if std::sync::Arc::ptr_eq(last, &copy) => *mask |= written,
+            _ => deferred.copied_into.push((copy, written)),
+        }
+    }
+
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted and records its upload on the prelude if changed, keeping
     /// both staging and host texture alive until the list is reset.
@@ -5921,6 +6001,14 @@ impl HostList {
             if let Some(first_upload) = upload.finish_refresh() {
                 uploads.push((upload, first_upload));
             }
+        }
+        // What this list's copies and resolves write is written for the lists
+        // submitted after it: their uploads leave those levels out. Told only
+        // now: this list's own uploads, decided above, run on its prelude,
+        // before its copies. (A list submitted again tells it again, which
+        // changes nothing.)
+        for (copy, written) in &self.deferred().copied_into {
+            copy.gpu_written.submit(*written);
         }
         uploads
     }
@@ -7247,14 +7335,19 @@ impl Meter {
                 let [blocks, draining, leaving, gone, refilled] = crate::pool::drains();
                 let [emptied, emptied_bytes, aged, aged_bytes, idle_bytes] =
                     [0, 1, 2, 3, 4].map(|i| crate::resource::LET_GO_FOR[i].load(Ordering::Relaxed));
+                let [in_holes, no_hole] = crate::pool::in_holes();
                 tracing::info!(
                     "texture blocks: {blocks} alive, {draining} being emptied ({leaving} of them with nothing left but what \
                          the card still runs), {gone} given back to the card since the start, {refilled} taken into use again for \
                          want of room elsewhere; host copies let go since the start: {emptied} to empty blocks ({} MB), \
-                         {aged} for room or age ({} MB); {} MB of host copies nothing showed at the last look under pressure",
+                         {aged} for room or age ({} MB); {} MB of host copies nothing showed at the last look under pressure; \
+                         without room, since the start {in_holes} textures put in free space of blocks already made, {no_hole} \
+                         found none; room line {}% of the budget, {}% with texture blocks' free space taken off",
                     emptied_bytes >> 20,
                     aged_bytes >> 20,
-                    idle_bytes >> 20
+                    idle_bytes >> 20,
+                    crate::resource::room_cap_percent(),
+                    crate::resource::room_percent()
                 );
             }
             {
@@ -7853,6 +7946,25 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// `VICTORY_VRAM_BUDGET_MB`: the card's memory every budget-led choice
+/// (texture room, spare blocks, staging, mip caps) counts on, in place of
+/// the budget the system reports, above or below it. Unset: the system's.
+/// The system's budget is the card less what other programs hold; above it,
+/// new memory makes the kernel move buffers to the PC's memory, the least
+/// recently used first, whosever they are, unless the title's cgroup is
+/// protected (`dmem.low`, which a foreground booster sets for the focused
+/// window's scope).
+fn vram_budget() -> Option<u64> {
+    static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 1024)
+            .map(|mb| mb << 20)
+    })
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -7893,7 +8005,7 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([
-            own.Budget,
+            vram_budget().unwrap_or(own.Budget),
             own.CurrentUsage,
             shared.Budget,
             shared.CurrentUsage,

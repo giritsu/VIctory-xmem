@@ -90,6 +90,18 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // `VICTORY_FSR_HOST=1` (off by default): AMD's PC FidelityFX serves
+        // the title's own upscaling at its own sizes, on any console
+        // profile; on Series S that is the title's 720p -> 1080p FSR, whose
+        // console programs are translated otherwise.
+        if std::env::var("VICTORY_FSR_HOST").is_ok_and(|v| v.trim() == "1") {
+            let dir = cfg.fidelityfx_dir.as_deref().context(
+                "VICTORY_FSR_HOST requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            )?;
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes

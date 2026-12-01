@@ -289,7 +289,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
+        // A list reset many times holds the most command memory it ever
+        // had: it goes (`HostList::worn`).
         if !ran.contains(&i)
+            || host.worn()
             || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0
         {
             continue;
@@ -602,6 +605,13 @@ fn new_list(
 }
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
+/// `VICTORY_BORROW_RECORDING` (see [`boxed`]).
+#[cfg(windows)]
+pub(crate) fn borrow_recording() -> bool {
+    static BORROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BORROW.get_or_init(|| crate::switch::on("VICTORY_BORROW_RECORDING"))
+}
+
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
@@ -634,8 +644,12 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
                     None
                 }
             }),
+        // `VICTORY_BORROW_RECORDING=1`: the title's own lists too (not only
+        // `VICTORY_THIN`'s) give their host list up when submitted and take
+        // one from the pool ([`fresh_list`]) at their next reset, instead of
+        // a new closed one at once.
         #[cfg(windows)]
-        borrow_recording: false,
+        borrow_recording: !thin && borrow_recording(),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -972,6 +986,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
+            // (Which of it, before it counts as copied into: an upload
+            // asked for on another thread from then on finds both.)
+            list.note_gpu_written(dst, None);
             crate::texture::host_written(dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1171,6 +1188,7 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, dst.resource, COPY_SOURCE);
             }
         }
+        list.note_gpu_written(dst.resource, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1336,6 +1354,7 @@ extern "system" fn resolve(
         list.twin_use(src, false, false);
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
+        list.note_gpu_written(dst, Some(dst_sub));
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));

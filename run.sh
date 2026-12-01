@@ -45,25 +45,30 @@ for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
-avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
-kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
-avail=$((avail+${kept:-0}))
-cap=$((avail-${KEEP_FREE:-8192}))
-if (( cap < 2048 )); then
-  if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
-  cap=2048
+if [ -n "${MEMORY_MAX:-}" ]; then
+  cap=$MEMORY_MAX
+else
+  avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+  kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
+  avail=$((avail+${kept:-0}))
+  cap=$((avail-${KEEP_FREE:-8192}))
+  if (( cap < 2048 )); then
+    if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
+    cap=2048
+  fi
 fi
+swap_max=${SWAP_MAX:-2G}
 if [ ! -f /proc/self/fd/1 ]; then
   log=$state/run/$mode-$(date +%Y%m%d-%H%M%S).log
   ln -sfn "$log" "$state/run/last.log"
   exec > >(tee "$log") 2>&1
 fi
-echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
+echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe | MemoryMax=${cap}M | SwapMax=${swap_max}"
 cd "$root"
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
   warm) args=(warm --used);;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
-exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=${swap_max}" -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"

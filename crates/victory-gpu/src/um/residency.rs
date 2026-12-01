@@ -14,8 +14,54 @@ const WARM: u8 = 2;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
-const WAVE: u64 = 5;
-const MOST: usize = 128;
+/// Default of [`wave`]: a pass every second tick (400 ms). Every fifth
+/// (one a second) left hot pages waiting up to a second for their move.
+const WAVE: u64 = 2;
+/// Default of [`most`]: 512 pages (32 MiB) a pass, some 80 MiB/s with
+/// [`WAVE`]. 128 pages a pass, one pass a second, moved 8 MiB/s against the
+/// 4 GB of the card the title may hold: minutes to follow a scene cut.
+const MOST: usize = 512;
+
+/// Ticks between passes that move pages: `VICTORY_PAGE_PASS_MS` (rounded to
+/// whole ticks, 200 ms to 5 s), else [`WAVE`].
+fn wave() -> u64 {
+    static ON: OnceLock<u64> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PAGE_PASS_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(WAVE, |ms| (ms / TICK.as_millis() as u64).clamp(1, 25))
+    })
+}
+
+/// Pages a pass moves at most, up and down for room together:
+/// `VICTORY_PAGE_MOVE_MB` (1 to 1024 MiB), else [`MOST`]. A pass's moves
+/// reach the card at the kick that ends it, so more of them make that kick
+/// take longer.
+fn most() -> usize {
+    static ON: OnceLock<usize> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PAGE_MOVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(MOST, |mb| ((mb.clamp(1, 1024) << 20) / K64 as u64) as usize)
+    })
+}
+
+/// `VICTORY_PAGE_SEEN=0` stops promoting non-WC pages just because the card
+/// saw them once (e.g. DMA texture streaming pools read back by the CPU).
+fn seen_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_PAGE_SEEN").is_some_and(|v| v == "0"))
+}
+
+/// `VICTORY_PAGE_WC_ONLY=1` promotes only write-combined (GPU-only) pools to
+/// VRAM and keeps CPU-cached pools (like the texture streaming pool) in RAM,
+/// avoiding slow PCIe VRAM readbacks during `texture::refresh`.
+fn wc_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_WC_ONLY").is_some_and(|v| v == "1"))
+}
 const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
@@ -468,10 +514,15 @@ fn tick(ticks: u64) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves();
+    let only_wc = wc_only();
+    let max_seen = most();
+    let want_seen = !only_wc && seen_on() && ticks.is_multiple_of(wave()) && !pressed && moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
+        if only_wc && !combined {
+            continue;
+        }
         let settled = BUSY_TICKS.load(Ordering::Relaxed).saturating_sub(paged.opened) >= NEVER;
         for index in 0..paged.pages() {
             let flags = paged.flags[index].load(Ordering::Relaxed);
@@ -498,7 +549,7 @@ fn tick(ticks: u64) {
                 }
                 if want_seen
                     && !combined
-                    && seen.len() < MOST
+                    && seen.len() < max_seen
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
                     && seen_untouched(paged, index)
@@ -547,10 +598,10 @@ fn tick(ticks: u64) {
             });
         }
     }
-    if !ticks.is_multiple_of(WAVE) {
+    if !ticks.is_multiple_of(wave()) {
         return;
     }
-    let mut budget = MOST;
+    let mut budget = most();
     let mut plan: Vec<(Vec<(usize, usize, usize)>, bool, usize)> = Vec::new();
     let mut planned = |moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
         let runs = runs(moves, most.min(*budget));
@@ -641,10 +692,16 @@ fn tick(ticks: u64) {
             strike(paged, index);
         }
     }
+    // Every placement of the pass is told and every view it retired is
+    // marked: the guard goes before the kick. The kick is where the kernel
+    // moves the pages (and waits up to a second for that): under the guard,
+    // every title thread that touched a page for the first time meanwhile
+    // (`lazy::materialize`), any page, waited for the whole move. Now only
+    // a thread that touches a page being moved waits, in the kernel.
+    drop(moving);
     if moved != 0 {
         kick();
     }
-    drop(moving);
 }
 
 fn touched_by_processor(paged: &Paged, index: usize) -> bool {

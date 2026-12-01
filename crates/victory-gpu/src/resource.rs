@@ -1169,6 +1169,9 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// The subresources lists' copies and resolves write on the host:
+    /// uploads from title memory leave them as they are.
+    pub(crate) gpu_written: crate::texture::GpuWritten,
     piece: Option<crate::pool::Piece>,
     leaving_alone: std::sync::atomic::AtomicBool,
 }
@@ -1754,9 +1757,10 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// Whether more host copies of textures the title fills may be made for shaders
 /// that pick textures by index (`draw.rs` `heap_textures`): always up to
 /// [`texture_floor_bytes`] bytes of them, beyond that while the card's memory
-/// in use by this process is under nine tenths of the budget the system gives
-/// it ([`ROOM_PERCENT`] says another share). Past the budget the system moves
-/// the card's memory into the PC's, which ended runs 20 and 24.
+/// in use by this process is under [`room_cap_percent`] of the budget the
+/// system gives it, and under [`room_percent`] with the free space of texture
+/// blocks taken off. Past the budget the system moves the card's memory into
+/// the PC's, which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1770,9 +1774,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // What is kept for the render targets a world makes in its first
         // frame ([`targets_room_kept`]) counts as used.
         Some([budget, used, ..]) => {
-            used < budget / 100 * 92
+            used < budget / 100 * room_cap_percent()
                 && used.saturating_sub(crate::pool::texture_room()) + targets_room_kept()
-                    < budget / 100 * ROOM_PERCENT
+                    < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1851,6 +1855,34 @@ pub(crate) fn room_lately() -> bool {
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
 const ROOM_PERCENT: u64 = 86;
+
+/// The card's memory in use, less the free space of texture blocks, under
+/// which [`room`] lets new textures be made: `VICTORY_TEXTURE_ROOM_PERCENT`
+/// (50 to 97), else [`ROOM_PERCENT`].
+#[cfg(windows)]
+pub(crate) fn room_percent() -> u64 {
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_PERCENT", ROOM_PERCENT))
+}
+
+/// The card's memory in use, all of it, under which [`room`] lets new
+/// textures be made: `VICTORY_TEXTURE_ROOM_CAP_PERCENT` (50 to 97), else 92.
+/// Past the budget the kernel does not refuse memory: it moves what does not
+/// fit to the PC's memory, which the card then reads over the bus. Raised,
+/// fewer textures wait; too high, frames stall at random.
+#[cfg(windows)]
+pub(crate) fn room_cap_percent() -> u64 {
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_CAP_PERCENT", 92))
+}
+
+#[cfg(windows)]
+fn percent_from(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(default, |percent| percent.clamp(50, 97))
+}
 
 /// For the card accounting line ([`card_accounting`]): the title texture
 /// made for a view of memory at `address` with the resource description
@@ -2200,6 +2232,101 @@ fn block_fates(
     (fate, back)
 }
 
+/// Whether textures still in use are moved out of the texture blocks the sweep waits out
+/// (`VICTORY_POOL_MOVE=1`, off by default), and how many MiB a second (`VICTORY_POOL_MOVE_MB`, 128).
+/// After crbns/victory-tapin's `drain_moves` (r30-r35), reimplemented on this tree's sweep.
+fn pool_move_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MOVE").is_some_and(|v| v == "1"))
+}
+
+fn pool_move_bytes() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_POOL_MOVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(128)
+            .clamp(8, 4096)
+    }) << 20
+}
+
+/// Since the start: textures moved out of waited-out blocks ([`move_out`]), their bytes, passes.
+#[cfg(windows)]
+pub(crate) static MOVED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Once a second, lets go of the host copies of textures the title fills whose piece lies in one of the
+/// `waited` blocks (draining, so no new piece goes there), up to [`pool_move_bytes`], as [`want_level`] replaces a
+/// copy: the next use makes it anew in another block from title memory, and the slots that show the old one go on
+/// showing it until the new one is filled (`grown`). Their slots are made due ([`crate::descriptor::host::moved`]) so
+/// the texture pass does that soon. Only textures placed in title memory, with no twin, the card never wrote into.
+#[cfg(windows)]
+fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < NEXT.load(Relaxed) {
+        return;
+    }
+    NEXT.store(now + 1000, Relaxed);
+    let budget = pool_move_bytes();
+    let (mut bytes, mut n) = (0u64, 0u64);
+    let mut starts = Vec::new();
+    for &at in all.iter() {
+        if bytes >= budget {
+            break;
+        }
+        // SAFETY: as in `take_idle` (the caller holds the table).
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let Ok(mut made) = r.host.made.try_lock() else {
+            continue;
+        };
+        let inside = made.as_ref().is_some_and(|(host, twin)| {
+            twin.is_none() && host.piece.is_some_and(|p| waited.contains(&p.block()))
+        });
+        if !inside {
+            continue;
+        }
+        // Under the lock, as in `want_level`.
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        if let Some(old) = made.take() {
+            bytes += old.0.bytes;
+            if old.0.filled {
+                sweep_members().remove(&at);
+            }
+            REPLACED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((crate::host::moment(), old));
+        }
+        n += 1;
+        starts.push(r.data() as u64);
+    }
+    if n == 0 {
+        return;
+    }
+    MOVED[0].fetch_add(n, Relaxed);
+    MOVED[1].fetch_add(bytes, Relaxed);
+    let passes = MOVED[2].fetch_add(1, Relaxed) + 1;
+    crate::descriptor::host::moved(starts);
+    if passes == 1 || passes.is_multiple_of(10) {
+        tracing::info!(
+            frame = crate::frame::current(),
+            moved = n,
+            mb = bytes >> 20,
+            blocks = waited.len(),
+            total = MOVED[0].load(Relaxed),
+            total_mb = MOVED[1].load(Relaxed) >> 20,
+            given_back = crate::pool::drains()[3],
+            "texture pool: textures in use moved out of blocks being emptied (VICTORY_POOL_MOVE)"
+        );
+    }
+}
+
 #[cfg(windows)]
 fn sole_idle(r: &Resource, made: &Option<Made>, idle_ms: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2464,6 +2591,14 @@ pub(crate) fn let_go_idle() {
                 room += gone(host, i.at, 2);
             }
         }
+        // `VICTORY_POOL_MOVE=1`: the blocks waited out still hold textures in use, so they never empty while
+        // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
+        if pool_move_on() {
+            let waited: Vec<usize> = (0..blocks.len()).filter(|&b| fate[b] == Fate::WaitedOut).collect();
+            if !waited.is_empty() {
+                move_out(&waited, &all);
+            }
+        }
         QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
     }
     drop(all);
@@ -2658,7 +2793,8 @@ impl HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
         let piece = crate::pool::piece_of(&texture);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
@@ -2673,6 +2809,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            gpu_written: crate::texture::GpuWritten::of(&desc),
             piece,
             leaving_alone: Default::default(),
         }
@@ -4205,6 +4342,243 @@ mod tests {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
         }
+    }
+
+    /// What the host GPU copied into a texture stays, level by level, when
+    /// a list that asked for the texture's upload earlier is submitted
+    /// after the copy's (`crate::texture::GpuWritten`). Two 8x8 textures of
+    /// two levels the title fills, their memory one byte value all over,
+    /// and a buffer of another value that the copies read.
+    ///
+    /// The baked one: a list reads it (which asks for its upload), a list
+    /// recorded after that copies the buffer into both of its levels and
+    /// is submitted first; the title memory changes; the first list is
+    /// submitted. The texture holds what the copies wrote, not the memory.
+    ///
+    /// The streamed one: the same with a copy into the small level only.
+    /// The small level holds what the copy wrote and the large one what
+    /// the memory held when the first list was submitted; and a list
+    /// recorded after the copy still brings the large level up to date.
+    #[cfg(windows)]
+    #[test]
+    fn what_the_host_copied_in_is_kept_from_an_upload_asked_for_earlier() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        if !crate::texture::keep_gpu_written() {
+            return; // turned off: the upload asked for earlier lands
+        }
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        const COPY_DEST: u32 = 0x400;
+        const RGBA8: u32 = 28;
+        const COPIED: u8 = 0xaa;
+        let committed = |desc: &ResourceDesc| {
+            let mut made = null;
+            assert_eq!(
+                create_committed(
+                    null,
+                    &PROPERTIES,
+                    0,
+                    desc,
+                    COPY_DEST,
+                    null.cast(),
+                    iid,
+                    &mut made
+                ),
+                S_OK
+            );
+            made
+        };
+        let (baked, streamed, read_into) = (
+            committed(&texture(8, 8, RGBA8, 2)),
+            committed(&texture(8, 8, RGBA8, 2)),
+            committed(&texture(8, 8, RGBA8, 1)),
+        );
+        let source = committed(&buffer(2048));
+        let (data, _) = buffer_bytes(source).unwrap();
+        // SAFETY: the buffer holds 2048 bytes.
+        unsafe { data.write_bytes(COPIED, 2048) };
+        // The title writes a texture's memory: every byte `value` (every
+        // texel of every level then, however the layout places them).
+        let fill = |image: This, value: u8| {
+            let (memory, desc) = texture_memory(image).unwrap();
+            let size = footprint(&desc).unwrap().size as usize;
+            // SAFETY: the texture's own committed memory.
+            unsafe { memory.cast_mut().write_bytes(value, size) };
+        };
+
+        let queue_iid = guid(
+            0x0ec870a6,
+            0x5d7e,
+            0x4c22,
+            [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed],
+        );
+        let allocator_iid = guid(
+            0x6102dee4,
+            0xaf59,
+            0x4b09,
+            [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24],
+        );
+        let list_iid = guid(
+            0x5b160d0f,
+            0xac1b,
+            0x4185,
+            [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55],
+        );
+        let mut queue = null;
+        let queue_desc = [0u32; 4];
+        assert_eq!(
+            crate::queue::create(null, queue_desc.as_ptr().cast(), &queue_iid, &mut queue),
+            S_OK
+        );
+        let new_list = || {
+            let (mut allocator, mut list) = (null, null);
+            assert_eq!(
+                crate::list::create_allocator(null, 0, &allocator_iid, &mut allocator),
+                S_OK
+            );
+            assert_eq!(
+                crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list),
+                S_OK
+            );
+            list
+        };
+        #[repr(C)]
+        struct Location {
+            resource: This,
+            kind: u32,
+            footprint: PlacedFootprint,
+        }
+        let rows = |side: u32| PlacedFootprint {
+            offset: 0,
+            format: RGBA8,
+            width: side,
+            height: side,
+            depth: 1,
+            row_pitch: 256,
+        };
+        let level = |resource: This, level: u64| Location {
+            resource,
+            kind: 0,
+            footprint: PlacedFootprint {
+                offset: level,
+                ..rows(0)
+            },
+        };
+        type Copy =
+            extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
+        let copy = |list: This, to: &Location, from: &Location| {
+            slot::<Copy>(list, 0x80)(list, to, 0, 0, 0, from, null.cast());
+        };
+        // Closes a list once its calls so far are translated: the order
+        // the lists are recorded in here is the order our threads work
+        // them out in (`crate::list::thin`).
+        let close = |list: This| {
+            crate::list::thin::for_external(list).unwrap();
+            slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+        };
+        // A list that reads `image`'s level 0 (into another texture): as a
+        // copy's source it is brought up to date first, as for a draw.
+        let reads = |image: This| {
+            let list = new_list();
+            copy(list, &level(read_into, 0), &level(image, 0));
+            close(list);
+            list
+        };
+        // A list that copies the buffer into `levels` of `image`.
+        let copies = |image: This, levels: &[u64]| {
+            let list = new_list();
+            for &l in levels {
+                let from = Location {
+                    resource: source,
+                    kind: 1,
+                    footprint: rows(8 >> l),
+                };
+                copy(list, &level(image, l), &from);
+            }
+            close(list);
+            list
+        };
+        // Submits a list and waits until it is on its way to the card:
+        // what the title memory holds then is what its uploads read.
+        let submit = |list: This| {
+            slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+            crate::queue::before_sync();
+        };
+        // The byte every texel of `image`'s level `l` holds on the host.
+        let held = |image: This, l: u32| -> u8 {
+            use windows::core::Interface;
+            let side = 8usize >> l;
+            let bytes = 256 * (side - 1) + 4 * side;
+            let readback = host.read_back_buffer(bytes as u64).unwrap();
+            let host_image = host_resource(image).unwrap();
+            let back = host.new_list().unwrap();
+            let out_to = Location {
+                resource: readback.as_raw().cast_const().cast(),
+                kind: 1,
+                footprint: rows(side as u32),
+            };
+            let out_from = level(host_image.as_raw().cast_const().cast(), u64::from(l));
+            // SAFETY: an open list, live resources, locations in the host
+            // layout; the copy has run when the buffer is read (`execute`
+            // waits), and the buffer holds `bytes` bytes.
+            unsafe {
+                if let Some((_, before)) = host_transition(image, 0x800) {
+                    back.list.ResourceBarrier(&[crate::host::transition(
+                        host_image,
+                        D3D12_RESOURCE_STATES(before as i32),
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                }
+                back.list.CopyTextureRegion(
+                    (&raw const out_to).cast(),
+                    0,
+                    0,
+                    0,
+                    (&raw const out_from).cast(),
+                    None,
+                );
+                back.close();
+                host.execute(&[&back]);
+                let mut mapped = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut mapped)).unwrap();
+                let read = std::slice::from_raw_parts(mapped.cast::<u8>(), bytes);
+                let first = read[0];
+                for row in 0..side {
+                    assert!(
+                        read[row * 256..][..4 * side].iter().all(|&b| b == first),
+                        "level {l}, row {row}: one value"
+                    );
+                }
+                readback.Unmap(0, None);
+                first
+            }
+        };
+
+        fill(baked, 0x11);
+        let draws = reads(baked);
+        let bake = copies(baked, &[0, 1]);
+        submit(bake);
+        fill(baked, 0x22);
+        submit(draws);
+        assert_eq!(
+            (held(baked, 0), held(baked, 1)),
+            (COPIED, COPIED),
+            "the upload asked for before the bake landed over it"
+        );
+
+        fill(streamed, 0x11);
+        let draws = reads(streamed);
+        let small = copies(streamed, &[1]);
+        submit(small);
+        fill(streamed, 0x22);
+        submit(draws);
+        assert_eq!((held(streamed, 0), held(streamed, 1)), (0x22, COPIED));
+        fill(streamed, 0x33);
+        submit(reads(streamed));
+        assert_eq!((held(streamed, 0), held(streamed, 1)), (0x33, COPIED));
     }
 
     /// A 16-bit depth texture the title also asks unordered access for gets
