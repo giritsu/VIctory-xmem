@@ -23,6 +23,8 @@
 /cache/
 /out/
 
+trainer
+
 # Executables, libraries, symbols
 *.exe
 *.dll

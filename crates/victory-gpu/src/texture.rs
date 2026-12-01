@@ -1311,6 +1311,7 @@ impl Staging {
                     continue;
                 }
                 if cached != Some((lo, hi)) {
+                    crate::um::residency::keep_in_ram(start + lo, hi - lo);
                     crate::host::copy_mapped(
                         tiled[lo..hi].as_mut_ptr(),
                         self.memory.wrapping_add(lo),
@@ -1442,6 +1443,7 @@ impl Staging {
                 return 0;
             }
             last.asked = now;
+            crate::um::residency::keep_in_ram(start, size);
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
@@ -1515,6 +1517,7 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
+            crate::um::residency::keep_in_ram(start, size);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1540,6 +1543,7 @@ impl Staging {
             }
             return size;
         }
+        crate::um::residency::keep_in_ram(start, size);
         let window = crate::um::lazy::linear(start, size);
         let scattered = window.is_none() && crate::um::lazy::there(start, size).is_some();
         if scattered || crate::um::touches_card(start, size) {

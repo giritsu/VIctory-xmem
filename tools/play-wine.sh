@@ -13,4 +13,7 @@ if [ -z "${PROTON_DIR:-}" ] && [ "${VICTORY_WINE_VIEW_TREE:-1}" != 0 ] && [ -x "
 fi
 export WINESERVER="$wineserver_cmd"
 trap 'timeout -k 1s 4s "$wineserver_cmd" -k >/dev/null 2>&1 || true' EXIT
+if [ "${ZROX:-0}" = 1 ] && [ "${2:-}" = "run" ] && [ -f "$root/trainer/Z-ROX.exe" ]; then
+  ( sleep 5; [ -d "${GAME:-}" ] && cd "$GAME"; "$wine_cmd" "$root/trainer/Z-ROX.exe" ) &
+fi
 "$wine_cmd" "$@"

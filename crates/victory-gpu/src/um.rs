@@ -507,12 +507,18 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    Some((
-        kind as u32,
-        reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
-    ))
+    let default_room = reached
+        .saturating_sub(CARD_KEPT_FOR_HOST)
+        .max(CARD_FOR_TITLE_AT_LEAST);
+    let room = std::env::var("VICTORY_CARD_TITLE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(default_room, |mb| {
+            (mb << 20)
+                .min(reached.saturating_sub(4 << 30))
+                .max(CARD_FOR_TITLE_AT_LEAST)
+        });
+    Some((kind as u32, room))
 }
 
 fn load() -> Option<Um> {
