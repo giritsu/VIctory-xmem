@@ -44,6 +44,30 @@ for dev in /sys/bus/pci/devices/*; do
 done
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
 export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+# A preset is a base below run.conf, the menu's settings and the command line.
+preset=
+if [ -f "$root/run.conf" ]; then
+  preset=$(sed -n 's/^VICTORY_PRESET=//p' "$root/run.conf" | tail -n 1)
+fi
+if [ -f "$root/local/menu.conf" ]; then
+  value=$(sed -n 's/^VICTORY_PRESET=//p' "$root/local/menu.conf" | tail -n 1)
+  if [ -n "$value" ]; then preset=$value; fi
+fi
+for kv in "$@"; do case "$kv" in VICTORY_PRESET=*) preset=${kv#VICTORY_PRESET=};; esac; done
+case "$preset" in
+  "") ;;
+  potato|low|medium|high|ultra)
+    if [ -f "$root/run.$preset.conf" ]; then
+      set -a
+      source "$root/run.$preset.conf"
+      set +a
+      echo "preset: $preset"
+    else
+      echo "warning: preset '$preset' has no run.$preset.conf" >&2
+    fi
+    ;;
+  *) echo "warning: unknown preset '$preset' (potato, low, medium, high, ultra)" >&2;;
+esac
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 # Word of a pad plugged in during play comes from udev by a socket, which does

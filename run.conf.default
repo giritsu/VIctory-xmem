@@ -20,6 +20,11 @@ VICTORY_PANEL=full
 # choices: info|warn|error|off
 VICTORY_LOG=info
 
+# Settings preset: potato, low, medium, high or ultra. Rows below override it;
+# changing the preset resets the preset's rows. See run.<preset>.conf.
+# choices: potato|low|medium|high|ultra
+VICTORY_PRESET=
+
 # Console profile.
 # choices: series-x|series-s
 CONSOLE=series-x
@@ -96,15 +101,15 @@ VICTORY_FSR_HOST=
 VICTORY_PRESENT_TIMING=
 
 # How far detailed models reach (0.05 to 1.0; lower: fewer draws, more pop-in).
-# choices: 0.05|0.1|0.15|0.25|0.35|0.5|0.75
+# choices: 0.05|0.1|0.15|0.25|0.35|0.5|0.75|1.0
 VICTORY_LOD_SCALE=1.0
 
 # Small object culling threshold (0.25 to 128; higher: small objects go sooner).
-# choices: 2.0|2.5|3.5|5.0|8.0|12.0|16.0
+# choices: 1.0|2.0|2.5|3.5|5.0|8.0|12.0|16.0
 VICTORY_SMALL_CULL=1.0
 
 # Simpler distant vehicles (-2 to 4; higher: simpler sooner).
-# choices: -1.0|0.5|1.5|2.5|4.0
+# choices: -1.0|0.0|0.5|1.5|2.5|4.0
 VICTORY_VEHICLE_LOD_BIAS=0.0
 
 # RAGE 9 engine detail. All optional; unset keeps the title's own setting.
@@ -157,12 +162,15 @@ VICTORY_TESS_LOW=
 VICTORY_ITER_TIER=
 
 # Scale the squared world LOD0/LOD1/LOD2 distances (0.05 to 1.0).
-# choices: 0.05|0.1|0.25|0.45|0.6|0.8|1.0
+# choices: 0.05|0.1|0.25|0.35|0.45|0.6|0.8|1.0
 VICTORY_WORLD_DIST_SCALE=
 
 # Skip the title's one-time movies; all: the looping menu backgrounds too.
 # choices: 1|all
 VICTORY_SKIP_BINK=
+
+# Skip only the intro movie, straight to the menu (the other movies play).
+VICTORY_SKIP_INTRO=
 
 # 0: open the game without preparing pipelines first (made at first use).
 VICTORY_WARM=
