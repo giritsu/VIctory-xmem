@@ -315,7 +315,12 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::thread::available_parallelism().map_or(THREADS, |n| n.get().min(THREADS));
+    let default_threads =
+        std::thread::available_parallelism().map_or(THREADS, |n| n.get().min(THREADS));
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(default_threads, |n| n.clamp(1, THREADS));
     let priority: Option<i32> = Some(-1);
     for i in 0..threads {
         let worker = move || {

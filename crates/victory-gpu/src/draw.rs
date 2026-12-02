@@ -3423,11 +3423,23 @@ impl State {
                 crate::texture::live_staging_bytes(),
             )
         };
+        let staged_cap = {
+            static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *CAP.get_or_init(|| {
+                std::env::var("VICTORY_STAGED_MAX_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map_or(384 << 20, |mb| mb << 20)
+            })
+        };
         let began = crate::clock::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            if SPENT.load(Ordering::Relaxed) >= bytes_at_most
+                || began.elapsed() > span
+                || (!required && staged_cap > 0 && crate::pool::staged() >= staged_cap)
+            {
                 served = false;
                 break;
             }

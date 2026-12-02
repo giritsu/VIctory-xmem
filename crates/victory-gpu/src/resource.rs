@@ -2515,6 +2515,19 @@ pub(crate) fn let_go_idle() {
             }
         }
     } else if !quiet(open && keep.room == 0) {
+        static SWEEP_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let min_ms = *SWEEP_MS.get_or_init(|| {
+            std::env::var("VICTORY_SWEEP_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        static LAST_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_sweep = crate::host::now_ms();
+        if open && min_ms > 0 && now_sweep.saturating_sub(LAST_SWEEP.load(Relaxed)) < min_ms {
+            return;
+        }
+        LAST_SWEEP.store(now_sweep, Relaxed);
         let found: Vec<usize> = {
             let members = sweep_members();
             members
