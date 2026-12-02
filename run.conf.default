@@ -194,6 +194,14 @@ VICTORY_SKIP_INTRO=
 # 0: open the game without preparing pipelines first (made at first use).
 VICTORY_WARM=
 
+# Processes that prepare the pipelines, 1 to 64. Unset: two thirds of the
+# logical processors, at most 16, as many as the memory takes.
+VICTORY_WARM_JOBS=
+
+# 1: sync each prepared pipeline's file to the disk as it is written (slower;
+# a file a power cut leaves short fails its hash and is made again anyway).
+VICTORY_WARM_SYNC=
+
 # Share GPU-written mips with compatible placed views.
 VICTORY_PLACED_COPIED=
 
