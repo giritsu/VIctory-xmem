@@ -399,6 +399,59 @@ pub(super) fn touched(at: usize) {
 /// seconds.
 /// Pools the title maps write-combined too: the title does not read them,
 /// we do.
+/// Quiet period (in 200 ms ticks) applied when texture refreshes read non-WC
+/// RAM pages, spanning `AUDIT_FRAMES` so texture pages stay off VRAM and avoid
+/// costly `card pull` / PCIe readback stalls while non-texture buffers still move.
+const HOST_READ_QUIET: u8 = 100;
+
+pub(crate) fn keep_in_ram(at: usize, len: usize) {
+    if len == 0 || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {
+        return;
+    }
+    let end = at.saturating_add(len).min(SPACE.1);
+    let mut held: Option<(usize, Arc<Paged>)> = None;
+    for page in at >> 16..end.div_ceil(K64) {
+        let Some((id, index)) = forward(page) else {
+            continue;
+        };
+        if held.as_ref().is_none_or(|(of, _)| *of != id) {
+            held = pool(id).map(|paged| (id, paged));
+        }
+        let Some((_, paged)) = held.as_ref().filter(|(_, p)| index < p.pages()) else {
+            continue;
+        };
+        let flags = paged.flags[index].load(Ordering::Relaxed);
+        if flags & ON_CARD != 0 {
+            if flags & TOUCHED == 0 {
+                paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+            }
+            continue;
+        }
+        if paged.combined.load(Ordering::Relaxed) {
+            continue;
+        }
+        if flags & STRIKES == 0 {
+            let mut demoted = false;
+            let _ = paged.flags[index].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |f| {
+                if f & ON_CARD != 0 {
+                    demoted = true;
+                    (f & TOUCHED == 0).then_some(f | TOUCHED)
+                } else if f & STRIKES == 0 {
+                    Some((f & !RETIRED) | (1 << 4))
+                } else {
+                    None
+                }
+            });
+            if demoted {
+                continue;
+            }
+        }
+        if paged.quiet[index].load(Ordering::Relaxed) < HOST_READ_QUIET {
+            paged.quiet[index].store(HOST_READ_QUIET, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) fn read_through(at: usize, len: usize) {
     if len < READ || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {
         return;
