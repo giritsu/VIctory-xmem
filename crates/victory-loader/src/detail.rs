@@ -103,18 +103,39 @@ pub(crate) const SHADOW_CASCADE_COUNT: Site = Site {
     bytes: &[0xc7, 0x05, 0xcb, 0x72, 0xdd, 0x02, 0x04, 0x00, 0x00, 0x00],
 };
 
-/// +0x5ad09fd: extended shadow distance (`[rsi+0x1c4]`).
+/// +0x5ad09fd: extended shadow distance (`[rsi+0x1c4]`, clamp to `[0, 1]` before `vmovss xmm2, [max]`).
 pub(crate) const SHADOW_DIST_EXT: Site = Site {
     at: 0x5ad09fd,
     what: "extended shadow distance",
-    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0xc4, 0x01, 0x00, 0x00],
+    bytes: &[
+        0xc5, 0xfa, 0x10, 0x86, 0xc4, 0x01, 0x00, 0x00, // vmovss xmm0, [rsi+0x1c4]
+        0xc5, 0xfa, 0x10, 0x0d, 0xcb, 0x64, 0x4f, 0x00, // vmovss xmm1, [1.0f]
+        0xc5, 0xe8, 0x57, 0xd2, // vxorps xmm2, xmm2, xmm2
+        0xc5, 0xf2, 0x5d, 0xc8, // vminss xmm1, xmm1, xmm0
+        0xc5, 0xfa, 0xc2, 0xc2, 0x01, // vcmpltss xmm0, xmm0, xmm2
+    ],
 };
 
-/// +0x5ad0a66: 4-cascade shadow distance scale (`[rsi+0xbc]`).
+/// +0x5ad0b50: 4-cascade shadow distance setter entry (clamp `xmm0` to `[0, 1]` before `vmovss xmm2, [max]`).
 pub(crate) const SHADOW_DIST_CASCADES: Site = Site {
-    at: 0x5ad0a66,
+    at: 0x5ad0b50,
     what: "4-cascade shadow distance",
-    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0xbc, 0x00, 0x00, 0x00],
+    bytes: &[
+        0xc5, 0xfa, 0x10, 0x0d, 0x80, 0x63, 0x4f, 0x00, // vmovss xmm1, [1.0f]
+        0xc5, 0xe8, 0x57, 0xd2, // vxorps xmm2, xmm2, xmm2
+        0xc5, 0xf2, 0x5d, 0xc8, // vminss xmm1, xmm1, xmm0
+        0xc5, 0xfa, 0xc2, 0xc2, 0x01, // vcmpltss xmm0, xmm0, xmm2
+    ],
+};
+
+/// +0x2243645: `maxTexUpgradesPerFrame` (`[rsi+0x110]`) -> `[0x146849848]`.
+pub(crate) const MAX_TEX_UPGRADES: Site = Site {
+    at: 0x2243645,
+    what: "max texture upgrades per frame",
+    bytes: &[
+        0x8b, 0x86, 0x10, 0x01, 0x00, 0x00, // mov eax, [rsi+0x110]
+        0x89, 0x05, 0xf7, 0x61, 0x60, 0x04, // mov [rip+0x46061f7], eax
+    ],
 };
 
 /// +0x22436f4: `shadowGrassShadows` (`[rsi+0x154]`) -> `+0x58cb810`.
@@ -463,20 +484,59 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             Vec::new(),
         ));
     }
-    if std::env::var("VICTORY_SHADOW_DIST").ok().is_some_and(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "0" | "low" | "min" | "off"
-        )
-    }) {
-        let zero_xmm0 = vec![0xc5, 0xf8, 0x57, 0xc0, 0x90, 0x90, 0x90, 0x90];
-        asked.push((
-            &SHADOW_DIST_EXT,
-            zero_xmm0.clone(),
-            "min".into(),
-            Vec::new(),
-        ));
-        asked.push((&SHADOW_DIST_CASCADES, zero_xmm0, "min".into(), Vec::new()));
+    if let Ok(spec) = std::env::var("VICTORY_SHADOW_DIST") {
+        let parse_dist = |s: &str| -> Option<f32> {
+            let t = s.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "low" | "min" | "off" => Some(0.0),
+                _ => t
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+            }
+        };
+        let s = spec.trim();
+        let parsed = if let Some((a, b)) = s.split_once('-').or_else(|| s.split_once(',')) {
+            parse_dist(a).zip(parse_dist(b))
+        } else {
+            parse_dist(s).map(|v| (v, v))
+        };
+        if let Some((ext, cascades)) = parsed {
+            // Sets xmm1 = val, xmm0 = 0.0; the following `vandnps xmm0, xmm0, xmm1`
+            // then loads `val` cleanly into xmm0 for the engine's lerp(min, max, val).
+            let clamp_val_code = |val: f32, len: usize| -> Vec<u8> {
+                let mut c = Vec::with_capacity(len);
+                c.push(0xb8);
+                c.extend(val.to_bits().to_le_bytes());
+                c.extend([0xc5, 0xf9, 0x6e, 0xc8]); // vmovd xmm1, eax
+                c.extend([0xc5, 0xf8, 0x57, 0xc0]); // vxorps xmm0, xmm0, xmm0
+                c.resize(len, 0x90);
+                c
+            };
+            asked.push((
+                &SHADOW_DIST_EXT,
+                clamp_val_code(ext, SHADOW_DIST_EXT.bytes.len()),
+                format!("{ext:.2}"),
+                Vec::new(),
+            ));
+            asked.push((
+                &SHADOW_DIST_CASCADES,
+                clamp_val_code(cascades, SHADOW_DIST_CASCADES.bytes.len()),
+                format!("{cascades:.2}"),
+                Vec::new(),
+            ));
+        }
+    }
+    if let Some(n) = std::env::var("VICTORY_MAX_TEX_UPGRADES")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| (1..=16).contains(&n))
+    {
+        let mut code = MAX_TEX_UPGRADES.bytes.to_vec();
+        code[0] = 0xb8;
+        code[1..5].copy_from_slice(&n.to_le_bytes());
+        code[5] = 0x90;
+        asked.push((&MAX_TEX_UPGRADES, code, format!("{n}"), Vec::new()));
     }
     let ecx_imm = |site: &Site, tier: u32| -> Vec<u8> {
         let mut c = site.bytes.to_vec();

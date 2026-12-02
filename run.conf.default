@@ -121,9 +121,13 @@ VICTORY_LOW_SHADOWS=
 # choices: 1|2|3
 VICTORY_SHADOW_CASCADES=
 
-# Shorten the extended and 4-cascade shadow distances.
-# choices: low
+# Scale extended and 4-cascade shadow distances (low=0, float 0..1, or ext-cascades).
+# choices: low|0.15-0.6|0.25-0.7|0.5|0.75
 VICTORY_SHADOW_DIST=
+
+# Max texture mip upgrades per frame (1 to 16; title default: 5; lower smooths streaming).
+# choices: 1|2|3|5
+VICTORY_MAX_TEX_UPGRADES=
 
 # Grass shadows off.
 # choices: 0
