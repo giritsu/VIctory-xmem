@@ -4,13 +4,19 @@
 A patched RADV maps the title's memory straight into the GPU, the way the
 console shares it, so nothing is copied back and forth every frame.
 
-No game files in here. Bring your own dump.
+This repository contains source code only. See the notice under [Run](#run).
 
 ## Status
 
 Project owner is currently working on a rewrite in a new repo (private ATM). xmem is still maintained and will continue to improve.  
 
 ## Run
+
+> **Before you start.** By following these steps you agree to use only copies of
+> the program that you obtained lawfully, and you confirm that you own or are
+> otherwise authorised to use the copy you point this build at. The project does
+> not help you obtain it and does not support unlawfully obtained copies. If
+> that is not the case, do not continue.
 
 ```sh
 ./setup.sh
@@ -29,7 +35,8 @@ and it resumes. With `VICTORY_WARM=0` the game opens at once
 instead and each pipeline is made the first time it is drawn: missing
 geometry and stutter at first, less each run as the cache fills.
 
-Settings go after the mode, or in `run.conf`:
+Settings go after the mode, or in `run.conf`. `VICTORY_*` variables put on the
+shell line before `run.sh` are cleared; put them after the mode instead:
 
 | Setting | Effect |
 |---------|--------|
@@ -37,6 +44,8 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_OUTPUT=2560x1440` | Output size: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160. 2560x1440 by default; with FSR 4, 3840x2160 unless set |
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
+| `VICTORY_FRAME_INTERVAL_MS=33.333` | Frame interval in ms: 33.333 for a 30 fps cap, 16.667 for 60, 0 for no wait; unset follows the title |
+| `VICTORY_KBM_PC=1` | PC-style keyboard and mouse controls (see [Controls](#controls)) |
 | `VICTORY_PILLARBOX=1` | With `VICTORY_FULLSCREEN=1`, black bars on a screen that is not 16:9 (ultrawide); uses a little more VRAM |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
@@ -51,9 +60,12 @@ Settings go after the mode, or in `run.conf`:
 | `KEEP_FREE=4096` | MiB of RAM left to the rest of the system (default 8192); the game gets what is available less this, and stutters under 12 GiB |
 | `VICTORY_FSR_4K=performance` | FSR 4 (quality, balanced or performance) to `VICTORY_OUTPUT`, 4K unless set, after `./setup.sh fsr4` |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation (FSR 3.1) on top of `VICTORY_FSR_4K`. An interface the title presents on a plane of its own stays sharp; otherwise it is interpolated with the scene |
+| `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` | With `VICTORY_FIDELITYFX_FRAMEGEN=1`: frame generation without AMD's proxy swap chain. The frames are generated and presented on VIctory's own queue, the real one about half a frame after the generated one, so the proxy's second queue does not share the card's only graphics queue with the game (RADV). Off by default; the log's `stats: fg_direct` line counts the presents and where the real frames landed |
+| `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=7` | AMD's frame generation overlays, summed: 1 tear lines, 2 reset indicators, 4 debug view, 16 pacing lines (the proxy only) |
 | `VICTORY_UI_PLANE=3840x2160` | Separate 4K HUD plane, including with host FSR |
 | `VICTORY_FSR_HOST=1` | FSR 4 for the title's own upscaling at its own sizes, any profile (Series S: 720p to 1080p), after `./setup.sh fsr4` |
 | `VICTORY_PRESENT_TIMING=1` | Log time spent in Present, successful render presents, SDK-generated frames and DXGI display timestamps where available |
+| `VICTORY_LATE_FENCE=1` | Submit behind in-flight cross-queue fences instead of draining on the CPU; helps some 1% lows |
 | `VICTORY_LOD_SCALE=0.35` | How far detailed models reach: 1.0 (the title's) is 1,000 m, 0.1 is 145 m. 0.05 to 1.0; fewer draws, more pop-in |
 | `VICTORY_SMALL_CULL=2.5` | Small objects go sooner the higher it is (the title's 1.0; 0.25 to 128) |
 | `VICTORY_VEHICLE_LOD_BIAS=0.5` | Simpler distant vehicles the higher it is (the title's 0.0; -2 to 4) |
@@ -62,6 +74,9 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
 | `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |
+| `VICTORY_GLASS_DITHER_OFF=1` | House window glass: stop the stripes that blink every other frame |
+| `VICTORY_GLASS_DIRT_OPACITY=0.4` | House window glass: the dirt opacity that removes the grey vertical drips; 0.4 keeps the panes' average brightness |
+| `VICTORY_KILL_CONTINUE=1` | Keep killed pixels in their quad, for the frosted-glass blinking lines |
 | `VICTORY_PANEL=full` | Performance panel: `full` (everything), `compact` (graph and a summary line), `fps` (just the frame rate) or `off`. `F3` hides it, `Shift+F3` steps through the modes; the in-game menu changes it at once |
 | `VICTORY_LOG=warn` | How much VIctory logs: `info` (default), `warn`, `error` or `off`; quieter runs format and write less text. Also takes a filter such as `victory_gpu=warn,info`. `VERBOSE=1` turns the Wine, vkd3d-proton and DXVK lines back on |
 | `VICTORY_PRESET=medium` | Settings preset: `potato`, `low`, `medium`, `high` or `ultra` (see [Presets](#presets)); individual settings override it |
@@ -200,12 +215,29 @@ With `VICTORY_KBM_PC=1` (off by default), the keyboard and mouse use a PC-style 
 
 `VICTORY_MOUSE_SENS` scales mouse look; `VICTORY_MOUSE_INVERT_Y=1` inverts Y.
 
+## Wine
+
+A crash in `ntdll.dll` (`RtlWakeAddressSingle`, a read near null) or a freeze
+at a random moment, minutes or hours in, is Wine's wait-on-address wake race,
+fixed in Wine by `81e52628b` (2026-10-14). `tools/wake-race.sh` tells whether
+the Wine or Proton you run on has it; if it does, use one that has that commit.
+
 ## Patches
 
 `patches/` holds what changes in Mesa, vkd3d-proton and Wine
 (`<name>.<submodule>.patch`: in a submodule of it). Edit under
 `deps/<name>`, rebuild with `./setup.sh <name>`, save with
 `tools/patch.sh <name>`.
+
+## Repacks and third-party distributions
+
+This project does not collaborate with, endorse or support groups that
+repackage it with proprietary code, assets, keys or cracks. A package that
+bundles any of those is not this project, and problems caused by one are out of
+scope. Do not ask for, link to or distribute such packages here.
+
+If you share a build, share this repository's source and let each user supply
+their own copy. Do not put proprietary files in a release archive.
 
 ## Credits
 
