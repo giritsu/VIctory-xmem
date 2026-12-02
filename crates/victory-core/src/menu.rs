@@ -1,5 +1,5 @@
-//! The settings of the in-game menu (`VICTORY_MENU=1`, F1): the ones the
-//! README lists for `run.conf`. The menu edits a file of `NAME=value` lines
+//! The settings of the in-game menu (`F1`; `VICTORY_MENU=0` turns it off): the
+//! ones the README lists for `run.conf`. The menu edits a file of `NAME=value` lines
 //! (`VICTORY_MENU_FILE`, `local/menu.conf` under `run.sh`) that `run.sh`
 //! sources after `run.conf`; every setting takes effect at the next start.
 
@@ -137,9 +137,9 @@ pub fn set_open(open: bool) {
     OPEN.store(open, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the menu is enabled (`VICTORY_MENU=1`; off by default).
+/// Whether the menu is enabled (`VICTORY_MENU=0` turns it off; on by default).
 pub fn enabled() -> bool {
-    std::env::var("VICTORY_MENU").is_ok_and(|v| v.trim() == "1")
+    std::env::var("VICTORY_MENU").map_or(true, |v| v.trim() != "0")
 }
 
 /// The menu's state: a value (or none) for each setting, and the selected
@@ -325,6 +325,35 @@ mod tests {
             s.iter()
                 .any(|s| s.name == "VICTORY_OUTPUT" && s.default == "2560x1440")
         );
+        for (name, default) in [
+            ("VICTORY_PILLARBOX", ""),
+            ("VICTORY_LOD_SCALE", "1.0"),
+            ("VICTORY_SMALL_CULL", "1.0"),
+            ("VICTORY_VEHICLE_LOD_BIAS", "0.0"),
+        ] {
+            assert!(
+                s.iter().any(|s| s.name == name && s.default == default),
+                "missing {name}={default} in run.conf.default"
+            );
+        }
+    }
+
+    #[test]
+    fn all_real_defaults_choices_round_trip() {
+        let settings = parse_defs(include_str!("../../../run.conf.default"));
+        for (row, setting) in settings.iter().enumerate() {
+            for choice in &setting.choices {
+                let conf = format!("{}={choice}\n", setting.name);
+                let menu = Menu::new(settings.clone(), &conf, none);
+                assert_eq!(
+                    menu.value(row),
+                    Some(choice.as_str()),
+                    "{}={choice} should round-trip through parse()",
+                    setting.name
+                );
+                assert_eq!(menu.conf(), conf);
+            }
+        }
     }
 
     #[test]
