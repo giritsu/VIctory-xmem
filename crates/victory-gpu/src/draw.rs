@@ -520,6 +520,14 @@ pub(crate) struct State {
     /// stage). Default `0` is conservatively dirty.
     gpu_exec_clean: u8,
     gpu_mem_clean: u8,
+    /// Whether a full legacy global UAV barrier has flushed BVH writes on this
+    /// list since the last BVH builder, raw-address store, or buffer copy.
+    /// Default `false` is conservatively dirty for cross-list safety.
+    bvh_clean: bool,
+    /// Reusable scratch buffers for `State::memory_ready` (zero per-dispatch allocs).
+    mem_addresses: Vec<u64>,
+    mem_written: Vec<u64>,
+    mem_constants: Vec<u32>,
 }
 
 impl Drop for State {
@@ -1095,7 +1103,10 @@ impl State {
             root_uav_slots,
             scanned,
             ready,
-            root_side
+            root_side,
+            mem_addresses,
+            mem_written,
+            mem_constants
         );
         self.pipeline = pipeline as usize;
     }
@@ -1134,6 +1145,7 @@ impl State {
         self.host_heaps = [usize::MAX; 2];
         self.gpu_exec_clean = 0;
         self.gpu_mem_clean = 0;
+        self.bvh_clean = false;
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1375,6 +1387,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.gpu_exec_clean = 0;
         self.gpu_mem_clean = 0;
+        self.bvh_clean = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -1549,42 +1562,51 @@ impl State {
     /// the views whose addresses it takes (`t`: the ray-tracing structures
     /// it walks).
     fn memory_ready(
-        &self,
+        &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
         compute: bool,
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
         let heap = self.view_heap().1;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        self.mem_addresses.clear();
+        self.mem_written.clear();
+        self.mem_constants.clear();
+        let roots = if compute { &self.compute } else { &self.graphics };
         // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
-        for root in self.roots_ref(compute) {
+        for u in &t.used {
+            if u.kind == ResourceType::Uav
+                && u.root == RootType::Descriptor
+                && let Some(&Root::View(address)) = roots.get(usize::from(u.slot))
+            {
+                self.mem_written.push(address);
+            }
+        }
+        for root in roots {
             match root {
                 // (Of a program that only walks structures, the structures'
                 // views below: its root views are constants and tables.)
                 Root::View(address) if use_ != crate::memory::Use::Reads => {
-                    addresses.push(*address)
+                    self.mem_addresses.push(*address);
                 }
-                Root::Constants(values) => constants.extend_from_slice(values),
+                Root::Constants(values) => self.mem_constants.extend_from_slice(values),
                 _ => {}
             }
         }
         for u in &t.host.user_data {
             if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
-                addresses.push(self.view_address(compute, u.slot, u.dword));
+                let addr = self.view_address(compute, u.slot, u.dword);
+                self.mem_addresses.push(addr);
             }
         }
         crate::memory::ready(
-            list, heap, &addresses, &written, &constants, use_, t.threads,
+            list,
+            heap,
+            &self.mem_addresses,
+            &self.mem_written,
+            &self.mem_constants,
+            use_,
+            t.threads,
         )
     }
 
@@ -1974,7 +1996,7 @@ impl State {
                 let ready = self.memory_ready(list, t, compute, use_);
                 #[cfg(feature = "diagnostics")]
                 BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                if uses_card && crate::pipeline::builder_runs() {
+                if uses_card && crate::pipeline::builder_runs() && !self.bvh_clean {
                     let barrier = D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         ..Default::default()
@@ -1982,6 +2004,10 @@ impl State {
                     // SAFETY: an open list; global UAV barrier flushes BVH builder writes
                     // before hardware image_bvh64_intersect_ray reads raw title addresses.
                     unsafe { l.ResourceBarrier(&[barrier]) };
+                    self.synced_all();
+                }
+                if use_ != crate::memory::Use::Reads {
+                    self.bvh_clean = false;
                 }
                 match ready {
                     Some(ready) => Some(ready),
@@ -4426,6 +4452,164 @@ impl State {
                 },
             );
         }
+        if matches!(
+            role,
+            Role::IrradianceSh | Role::PrimarySh | Role::LightMixerSh
+        ) {
+            let slot_off = match role {
+                Role::IrradianceSh => crate::ambient::IRRADIANCE_SH,
+                Role::PrimarySh => crate::ambient::PRIMARY_SH,
+                Role::LightMixerSh => crate::ambient::LIGHTMIXER_SH,
+                _ => unreachable!(),
+            };
+            if role == Role::PrimarySh {
+                static LOGGED_PRIMARY_2D: AtomicU64 = AtomicU64::new(0);
+                if LOGGED_PRIMARY_2D.swap(1, Ordering::Relaxed) == 0 {
+                    for dw in [16u32, 24, 32, 40] {
+                        if let Some((d, _)) = self.table_view(t, ResourceType::Uav, (1, dw)) {
+                            tracing::info!(
+                                program = %p.name,
+                                dword = dw,
+                                dim = d.Dimension.0,
+                                fmt = d.Format.0,
+                                w = d.Width,
+                                h = d.Height,
+                                depth = d.DepthOrArraySize,
+                                "ambient inspect: PrimarySh extra UAV"
+                            );
+                        }
+                    }
+                }
+            }
+            let Some((resource, _)) = self.bound_reflection(t, ResourceType::Uav, slot_off) else {
+                once!(?role, program = %p.name, "no SH probe UAV bound");
+                return false;
+            };
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot_off.0))
+            else {
+                return false;
+            };
+            let handle = table + u64::from(slot_off.1) * 4;
+            let Some((title_addr, byte_len)) = crate::descriptor::view(handle)
+                .as_ref()
+                .and_then(crate::descriptor::host::buffer_range)
+            else {
+                once!(?role, program = %p.name, "no SH probe buffer range");
+                return false;
+            };
+            let d = unsafe { resource.GetDesc() };
+            if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                || !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            {
+                once!(?role, program = %p.name, dim = d.Dimension.0, "SH probe UAV is not a UAV buffer");
+                return false;
+            }
+            let offset = if d.Width == byte_len {
+                0
+            } else if let Some(shadow) = crate::shadow::find(title_addr, byte_len)
+                && shadow.buffer.as_raw() == resource.as_raw()
+            {
+                shadow.offset(title_addr)
+            } else {
+                once!(
+                    ?role,
+                    program = %p.name,
+                    title_addr = format_args!("{title_addr:#x}"),
+                    byte_len,
+                    host_width = d.Width,
+                    "SH probe UAV offset could not be verified"
+                );
+                return false;
+            };
+            if offset % 16 != 0 || offset + byte_len > d.Width || byte_len < 56 {
+                once!(?role, program = %p.name, offset, byte_len, host_width = d.Width, "SH probe UAV bounds invalid");
+                return false;
+            }
+            let probes = (byte_len / 56).min(65535 * 64) as u32;
+            static LOGGED_SH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let bit = 1u32 << (role as u32);
+            if LOGGED_SH.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                tracing::info!(
+                    ?role,
+                    program = %p.name,
+                    title_addr = format_args!("{title_addr:#x}"),
+                    offset,
+                    byte_len,
+                    host_width = d.Width,
+                    probes,
+                    "ambient SH clamp bound"
+                );
+            }
+            if crate::ambient::sh_cap() == 0.0 || probes == 0 {
+                return false;
+            }
+            let (title, heap) = self.view_heap();
+            let Some(slot) = heap.dynamic(1) else {
+                return false;
+            };
+            self.dynamic
+                .push((std::ptr::from_ref(title) as usize, slot, 1));
+            heap.raw_uav_at(slot, &resource, offset, byte_len);
+            list.keep(&resource);
+            let image = heap.gpu_handle(slot);
+            return crate::ambient::after(
+                list,
+                role,
+                &Views {
+                    image,
+                    depth: image,
+                    size: [probes, 1],
+                    slices: 1,
+                    depth_size: [probes, 1],
+                },
+            );
+        }
+        if matches!(role, Role::SkyRadiance | Role::ShadowMask) {
+            static LOGGED_DIAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let bit = 1u32 << (role as u32);
+            if LOGGED_DIAG.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                let dwords: &[u32] = if role == Role::SkyRadiance {
+                    &[16, 24, 40]
+                } else {
+                    &[16]
+                };
+                for &dw in dwords {
+                    if let Some((d, _)) = self.table_view(t, ResourceType::Uav, (1, dw)) {
+                        tracing::info!(
+                            ?role,
+                            program = %p.name,
+                            dword = dw,
+                            dim = d.Dimension.0,
+                            fmt = d.Format.0,
+                            w = d.Width,
+                            h = d.Height,
+                            depth = d.DepthOrArraySize,
+                            "ambient inspect: unhooked RT/sky UAV"
+                        );
+                    }
+                }
+            }
+            return false;
+        }
+        if role == Role::Resolve {
+            static LOGGED_RESOLVE_UAVS: AtomicU64 = AtomicU64::new(0);
+            if LOGGED_RESOLVE_UAVS.swap(1, Ordering::Relaxed) == 0 {
+                for dw in [128u32, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208] {
+                    if let Some((d, _)) = self.table_view(t, ResourceType::Uav, (1, dw)) {
+                        tracing::info!(
+                            program = %p.name,
+                            dword = dw,
+                            dim = d.Dimension.0,
+                            fmt = d.Format.0,
+                            w = d.Width,
+                            h = d.Height,
+                            depth = d.DepthOrArraySize,
+                            "ambient inspect: ScreenProbes_TemporalResolve UAV"
+                        );
+                    }
+                }
+            }
+        }
         let at = match role {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
@@ -5409,6 +5593,7 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.bvh_clean = false;
     }
 
     pub(crate) fn synced(&mut self, stages: u8) {
@@ -5422,6 +5607,7 @@ impl State {
         self.synced(crate::waits::SHADERS);
         self.gpu_exec_clean = crate::waits::SHADERS;
         self.gpu_mem_clean = crate::waits::SHADERS;
+        self.bvh_clean = true;
     }
 
     /// Narrows a precise enhanced barrier `asked` to stages actually dirty on

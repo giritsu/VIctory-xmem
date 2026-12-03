@@ -1516,6 +1516,19 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// Runs `Memory::land` for a coalesced batch of builder addresses under one
+/// `MEMORY` mutex acquisition at list submission time.
+pub(crate) fn land_batch(addrs: &[u64]) {
+    if addrs.is_empty() {
+        return;
+    }
+    if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        for &at in addrs {
+            m.land(at);
+        }
+    }
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -1647,12 +1660,11 @@ pub(crate) fn ready(
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
-            list.defer_host(move || {
-                if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    m.land(at);
-                }
-            });
-            m.bring_up(list);
+            if at & 0xFF == 0
+                || (at / PAGE..=(at + VIEW - 1) / PAGE).any(|p| m.pages.contains_key(&p))
+            {
+                list.defer_memory_land(at);
+            }
         }
         if builds
             && written.contains(&at)
@@ -1697,8 +1709,9 @@ pub(crate) fn ready(
         *sum += n;
     }
     let key = std::ptr::from_ref(heap) as usize;
-    let (base, made, card_made, stretch_made) = match m.heaps.get(&key) {
-        Some(&run) => run,
+    let heap_known = m.heaps.get(&key).copied();
+    let (base, made, card_made, stretch_made) = match heap_known {
+        Some(run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
             let base = heap.dynamic(COPIES + 1)?;
@@ -1728,15 +1741,21 @@ pub(crate) fn ready(
         list.arena_uses
             .store(true, std::sync::atomic::Ordering::Release);
     }
-    m.heaps.insert(
-        key,
-        (
-            base,
-            m.copies.len() as u32,
-            m.card_pages.len(),
-            m.stretches.len(),
-        ),
-    );
+    if heap_known.is_none()
+        || made as usize != m.copies.len()
+        || card_made != m.card_pages.len()
+        || stretch_made != m.stretches.len()
+    {
+        m.heaps.insert(
+            key,
+            (
+                base,
+                m.copies.len() as u32,
+                m.card_pages.len(),
+                m.stretches.len(),
+            ),
+        );
+    }
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which

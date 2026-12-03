@@ -2126,6 +2126,9 @@ enum Step {
     /// Work that writes host memory only, and the title memory it reads
     /// (from, to; empty for none).
     Host(Box<dyn Fn() + Send>, (usize, usize)),
+    /// Batched `crate::memory::land` addresses recorded between title-memory
+    /// writes, executed under a single `MEMORY` mutex acquisition at submit time.
+    MemoryLand(Vec<u64>),
     /// Brings a texture's staging buffer up to date and uploads it on the
     /// list's prelude when changed: once per submission, whichever lists
     /// sample it, until a `Copy` or `Run` intervenes.
@@ -2210,6 +2213,10 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Index of the active `Step::MemoryLand` batch in `copies` since the last
+    /// title-memory write, so consecutive BVH builder dispatches coalesce into
+    /// one lock acquisition at submit time.
+    memory_land_step: Option<usize>,
 }
 
 impl Deferred {
@@ -2235,6 +2242,7 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        self.memory_land_step = None;
     }
 
     /// Clears all per-recording entries while retaining collection capacity
@@ -2244,6 +2252,7 @@ impl Deferred {
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         self.upload_bytes = 0;
         self.copies.clear();
+        self.memory_land_step = None;
         if self.copies.capacity() > 4096 {
             self.copies.shrink_to(256);
         }
@@ -2878,7 +2887,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 },
-                Step::Refresh(..) | Step::Host(..) => {}
+                Step::Refresh(..) | Step::Host(..) | Step::MemoryLand(..) => {}
             }
         }
     }
@@ -5990,6 +5999,21 @@ impl HostList {
             .push(Step::Host(Box::new(work), (0, 0)));
     }
 
+    /// Coalesces a deferred `crate::memory::land(at)` call into the current
+    /// `Step::MemoryLand` batch (until a title-memory write intervenes).
+    pub(crate) fn defer_memory_land(&self, at: u64) {
+        let mut d = self.deferred();
+        if let Some(i) = d.memory_land_step
+            && let Some(Step::MemoryLand(addrs)) = d.copies.get_mut(i)
+        {
+            addrs.push(at);
+            return;
+        }
+        let i = d.copies.len();
+        d.copies.push(Step::MemoryLand(vec![at]));
+        d.memory_land_step = Some(i);
+    }
+
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
     /// memory at `from`.
     pub(crate) fn defer_host_read(
@@ -6171,6 +6195,19 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
+                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                    }
+                    continue;
+                }
+                Step::MemoryLand(addrs) => {
+                    batch.fill();
+                    #[cfg(feature = "diagnostics")]
+                    let started = crate::clock::Instant::now();
+                    let _step = crate::timeline::span("a step of ours");
+                    crate::memory::land_batch(addrs);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        add(C::Runs, addrs.len() as u64);
                         add(C::RunUs, started.elapsed().as_micros() as u64);
                     }
                     continue;
