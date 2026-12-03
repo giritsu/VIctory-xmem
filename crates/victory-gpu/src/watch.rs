@@ -2226,11 +2226,20 @@ fn guard_shared(
     rest: std::time::Duration,
 ) -> Vec<usize> {
     if came.iter().any(|&(_, view)| !view) {
-        // (Changes no block's protection: the sets of what is where.)
-        let mut g = guards_timed();
-        for &(block, view) in came {
-            if g.absent.remove(block) && !view {
-                g.foreign.insert(block);
+        // A remap brings its blocks at once, and a thousand of them walked under
+        // the lock alone freezes every thread that faults meanwhile: one hold of
+        // 167 ms was measured with a whole remap under it. Taken in parts, so a
+        // fault waits for a part and not for the whole (the sets change no
+        // block's protection, and a block is only touched by the thread mapping
+        // it, so parts may be taken apart).
+        const PER_HOLD: usize = 256;
+        for part in came.chunks(PER_HOLD) {
+            // (Changes no block's protection: the sets of what is where.)
+            let mut g = guards_timed();
+            for &(block, view) in part {
+                if g.absent.remove(block) && !view {
+                    g.foreign.insert(block);
+                }
             }
         }
     }
