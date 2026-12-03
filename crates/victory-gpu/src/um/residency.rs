@@ -9,8 +9,8 @@ const NEVER: u64 = 600;
 const BUSY: usize = 512;
 const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
-const PROBATION: u8 = 10;
-const WARM: u8 = 2;
+const PROBATION: u8 = 25;
+const WARM: u8 = 5;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
@@ -22,10 +22,9 @@ const WAVE: u64 = 2;
 /// 4 GB of the card the title may hold: minutes to follow a scene cut.
 const MOST: usize = 512;
 /// Pages that go down in a wave for a touch of the title's or a read of ours
-/// ([`read_through`]): a wave holds `lazy::moving` while its pages move (36
-/// to 150 us each in run play-1201), and the title's first touches of its
-/// pages wait for it.
-const DOWN_MOST: usize = 512;
+/// ([`read_through`]): capped at 128 pages (8 MiB) so a single `kick()` stays
+/// short instead of causing 40-100 ms frame hitches.
+const DOWN_MOST: usize = 128;
 
 /// Ticks between passes that move pages: `VICTORY_PAGE_PASS_MS` (rounded to
 /// whole ticks, 200 ms to 5 s), else [`WAVE`].
@@ -61,14 +60,10 @@ const RETIRED: u8 = 2;
 const CROWDED: u8 = 4;
 const TOUCHED: u8 = 8;
 const STRIKES: u8 = 0xf0;
-/// Strikes after which a page stays in the PC's memory: the processor (the
-/// title, or our reads of it) took it down this many times, each time after
-/// its probation. Its probation doubled each time but stopped at 51 s, and
-/// such pages went up and down for as long as the game ran: session
-/// play-1202-2047 took 39,412 down for a touch (11,327 within two seconds of
-/// going up) and read 2.2 GB of title memory on the card at about 100 MB/s, in
-/// 5 s windows of 20-30 ms a frame.
-const SETTLED: u8 = 4;
+/// Strikes after which a page stays in the PC's memory: two strikes stops
+/// CPU-written / streaming pages (like `pool 16`) from bouncing up and down
+/// 4x over the slow PCIe BAR while still giving a once-touched page one retry.
+const SETTLED: u8 = 2;
 
 const UP: usize = 0;
 const DOWN_COLD: usize = 1;
@@ -438,14 +433,17 @@ pub(crate) fn keep_in_ram(at: usize, len: usize) {
         if paged.combined.load(Ordering::Relaxed) {
             continue;
         }
-        if flags & STRIKES == 0 {
+        if (flags & STRIKES) >> 4 < SETTLED {
             let mut demoted = false;
             let _ = paged.flags[index].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |f| {
                 if f & ON_CARD != 0 {
                     demoted = true;
                     (f & TOUCHED == 0).then_some(f | TOUCHED)
-                } else if f & STRIKES == 0 {
-                    Some((f & !RETIRED) | (1 << 4))
+                } else if (f & STRIKES) >> 4 < SETTLED {
+                    // Texture source pages are read by CPU (`texture.rs`), never by GPU
+                    // directly from title RAM: settle them immediately so they never bounce
+                    // into VRAM and trigger slow PCIe BAR readbacks later.
+                    Some((f & !(RETIRED | STRIKES)) | (SETTLED << 4))
                 } else {
                     None
                 }
