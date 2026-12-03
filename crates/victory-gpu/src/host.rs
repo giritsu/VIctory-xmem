@@ -5413,14 +5413,16 @@ impl HostList {
         }
     }
 
-    /// The list binds a pipeline: it and its root signature are kept until
-    /// the list is reset, and its name noted, the first time only (a kept
-    /// pipeline's address names no other).
+    /// The list binds a pipeline: it is kept until the list is reset, and its
+    /// name noted in diagnostics, the first time only (a kept pipeline's
+    /// address names no other). Root signatures are cached for process
+    /// lifetime in `pipeline::host`, so skipping per-list `AddRef`/`Release`
+    /// avoids cross-thread refcount cache-line bouncing across `list::thin`.
     pub(crate) fn bind_pipeline(
         &self,
-        name: &str,
+        _name: &str,
         pso: &ID3D12PipelineState,
-        root: &ID3D12RootSignature,
+        _root: &ID3D12RootSignature,
     ) {
         {
             let mut deferred = self.deferred();
@@ -5428,9 +5430,9 @@ impl HostList {
                 return;
             }
             deferred.kept.push(pso.clone().into());
-            deferred.kept.push(root.clone().into());
         }
-        self.used_pipeline(name);
+        #[cfg(feature = "diagnostics")]
+        self.used_pipeline(_name);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {

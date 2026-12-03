@@ -284,57 +284,96 @@ const WINDOW_MOST: u64 = 64;
 
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
+#[cfg(feature = "diagnostics")]
 static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(feature = "diagnostics")]
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
-fn in_place_indirect(arguments: u64, kind: u32) {
-    IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
-    IN_PLACE_INDIRECT[1].fetch_add(u64::from(true), Ordering::Relaxed);
-    let slot = match kind {
-        2 => 1,
-        10 => 2,
-        _ => 0,
-    };
-    let mut ranges = IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    ranges.entry(arguments >> 20).or_default()[slot] += 1;
+#[inline]
+fn in_place_indirect(_arguments: u64, _kind: u32) {
+    #[cfg(feature = "diagnostics")]
+    {
+        IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
+        IN_PLACE_INDIRECT[1].fetch_add(u64::from(true), Ordering::Relaxed);
+        let slot = match _kind {
+            2 => 1,
+            10 => 2,
+            _ => 0,
+        };
+        let mut ranges = IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        ranges.entry(_arguments >> 20).or_default()[slot] += 1;
+    }
 }
 
 /// With the frame line: indirect executions with arguments in place per
 /// frame over `frames`, and the ranges most of them came from.
-pub(crate) fn in_place_indirect_line(frames: f64) {
+pub(crate) fn in_place_indirect_line(_frames: f64) {
     #[cfg(feature = "diagnostics")]
-    crate::indirect::batch::line(frames);
-    #[cfg(feature = "diagnostics")]
-    crate::waits::line(frames);
-    let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
-    if all == 0 {
-        return;
+    {
+        crate::indirect::batch::line(_frames);
+        crate::waits::line(_frames);
+        let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
+        if all == 0 {
+            return;
+        }
+        let ranges =
+            std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut by: Vec<(u64, [u64; 3])> = ranges.into_iter().collect();
+        by.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
+        let top: Vec<String> = by
+            .iter()
+            .take(6)
+            .map(|(mb, n)| {
+                format!(
+                    "{:#x}+1MiB: {:.0} draws {:.0} dispatches {:.0} mesh",
+                    mb << 20,
+                    n[0] as f64 / _frames,
+                    n[1] as f64 / _frames,
+                    n[2] as f64 / _frames
+                )
+            })
+            .collect();
+        tracing::info!(
+            "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them; from {} ranges of 1 MiB, the busiest: {}",
+            all as f64 / _frames,
+            alone as f64 / _frames,
+            by.len(),
+            top.join("; ")
+        );
     }
-    let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut by: Vec<(u64, [u64; 3])> = ranges.into_iter().collect();
-    by.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
-    let top: Vec<String> = by
-        .iter()
-        .take(6)
-        .map(|(mb, n)| {
-            format!(
-                "{:#x}+1MiB: {:.0} draws {:.0} dispatches {:.0} mesh",
-                mb << 20,
-                n[0] as f64 / frames,
-                n[1] as f64 / frames,
-                n[2] as f64 / frames
-            )
-        })
-        .collect();
-    tracing::info!(
-        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them; from {} ranges of 1 MiB, the busiest: {}",
-        all as f64 / frames,
-        alone as f64 / frames,
-        by.len(),
-        top.join("; ")
-    );
+}
+
+/// Stack-only cache of host D3D12 root descriptor/table bindings for one root
+/// signature (graphics or compute). Cleared whenever the root signature is
+/// changed or invalidated, avoiding redundant `Set*Root*` COM calls with zero
+/// heap allocation and zero cross-thread atomic contention.
+#[derive(Default)]
+struct RootCache {
+    /// 0=unset, 1=cbv, 2=srv, 3=uav, 4=table.
+    tag: [u8; 16],
+    val: [u64; 16],
+}
+
+impl RootCache {
+    #[inline]
+    fn clear(&mut self) {
+        self.tag = [0; 16];
+    }
+
+    #[inline]
+    fn need_u64(&mut self, param: u32, kind: u8, v: u64) -> bool {
+        let p = param as usize;
+        if p < 16 {
+            if self.tag[p] == kind && self.val[p] == v {
+                return false;
+            }
+            self.tag[p] = kind;
+            self.val[p] = v;
+        }
+        true
+    }
 }
 
 /// The records clamped by the pass opened last ([`batches`]).
@@ -430,6 +469,7 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    host_params: [RootCache; 2],
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -455,6 +495,9 @@ pub(crate) struct State {
     >,
     root_side: std::collections::HashMap<u64, u64>,
     counts: [u32; 6],
+    /// Per-list batch of DRAWN, DISPATCHED, DROPPED flushed in `counted()` to avoid
+    /// ~10k/frame cross-core atomic cache-line bouncing across `list::thin` threads.
+    local_ops: [u32; 3],
     settled: (u64, usize, u32),
     vertex_stamp: u32,
     index_stamp: u32,
@@ -488,6 +531,16 @@ impl State {
             if n != 0 {
                 crate::records::count(what, u64::from(n));
             }
+        }
+        let [d, c, r] = std::mem::take(&mut self.local_ops);
+        if d != 0 {
+            DRAWN.fetch_add(u64::from(d), Ordering::Relaxed);
+        }
+        if c != 0 {
+            DISPATCHED.fetch_add(u64::from(c), Ordering::Relaxed);
+        }
+        if r != 0 {
+            DROPPED.fetch_add(u64::from(r), Ordering::Relaxed);
         }
     }
 
@@ -1059,6 +1112,8 @@ impl State {
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.host_params[0].clear();
+        self.host_params[1].clear();
         self.host_heaps = [usize::MAX; 2];
     }
 
@@ -1296,6 +1351,8 @@ impl State {
         self.settled = (u64::MAX, 0, 0);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.host_params[0].clear();
+        self.host_params[1].clear();
         self.host_heaps = [0; 2];
         if self.topology_set {
             self.set_topology(list, self.topology);
@@ -1796,6 +1853,8 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+            self.host_params[0].clear();
+            self.host_params[1].clear();
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -1816,6 +1875,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.host_params[usize::from(compute)].clear();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -1838,8 +1898,11 @@ impl State {
                 self.rec_audit(&stage.shader.hash, &t.tables, compute);
             }
             if let Some(param) = stage.page_param {
-                unsafe {
-                    l.SetComputeRootUnorderedAccessView(param, list.write_page_target());
+                let target = list.write_page_target();
+                if self.host_params[1].need_u64(param, 3, target) {
+                    unsafe {
+                        l.SetComputeRootUnorderedAccessView(param, target);
+                    }
                 }
             }
             STORES.set(true);
@@ -1860,6 +1923,7 @@ impl State {
                     l.SetComputeRootSignature(&p.root);
                     l.SetPipelineState(&p.pso);
                 }
+                self.host_params[1].clear();
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -1889,7 +1953,7 @@ impl State {
                 let ready = self.memory_ready(list, t, compute, use_);
                 #[cfg(feature = "diagnostics")]
                 BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                if uses_card {
+                if uses_card && crate::pipeline::builder_runs() {
                     let barrier = D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         ..Default::default()
@@ -1987,7 +2051,10 @@ impl State {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
-                        if let Some(m) = &memory {
+                        if let Some(m) = &memory
+                            && self.host_params[usize::from(compute)]
+                                .need_u64(param, 2, m.directory)
+                        {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
@@ -2006,13 +2073,17 @@ impl State {
                         match self.heap_buffers(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                            Some(gpu) => {
+                                if self.host_params[usize::from(compute)].need_u64(param, 2, gpu) {
+                                    unsafe {
+                                        if compute {
+                                            l.SetComputeRootShaderResourceView(param, gpu);
+                                        } else {
+                                            l.SetGraphicsRootShaderResourceView(param, gpu);
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             None => {
                                 once!("a shader picks buffers from a view heap that is not set")
                             }
@@ -2054,12 +2125,18 @@ impl State {
                         ));
                     }
                     // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                    if self.host_params[usize::from(compute)].need_u64(
+                        param,
+                        if srv { 2 } else { 1 },
+                        gpu,
+                    ) {
+                        unsafe {
+                            match (compute, srv) {
+                                (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                                (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                                (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+                                (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                            }
                         }
                     }
                 }
@@ -2070,7 +2147,9 @@ impl State {
                 }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
-                    if let Some(m) = &memory {
+                    if let Some(m) = &memory
+                        && self.host_params[usize::from(compute)].need_u64(param, 3, m.faults)
+                    {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
@@ -2745,11 +2824,13 @@ impl State {
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+        if self.host_params[usize::from(compute)].need_u64(param, 4, handle.ptr) {
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.SetGraphicsRootDescriptorTable(param, handle);
+                }
             }
         }
         true
@@ -2827,11 +2908,13 @@ impl State {
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+        if self.host_params[usize::from(compute)].need_u64(param, 4, handle.ptr) {
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.SetGraphicsRootDescriptorTable(param, handle);
+                }
             }
         }
         true
@@ -4087,13 +4170,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[2] += 1;
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[2] += 1;
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why(
@@ -4108,7 +4191,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[2] += 1;
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4126,7 +4209,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !bound {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[2] += 1;
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4201,7 +4284,7 @@ impl State {
             );
         }
         self.buffers_written();
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.local_ops[1] += 1;
         self.after_dispatch(list, p);
     }
 
@@ -4221,6 +4304,7 @@ impl State {
             }
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.host_params[1].clear();
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -4511,6 +4595,7 @@ impl State {
         if done {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.host_params[1].clear();
         }
     }
 
@@ -4887,13 +4972,13 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
                     self.drew(list, self.draw_pipeline());
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    self.local_ops[0] += 1;
                     true
                 }
                 Err(_) => false,
             };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[2] += 1;
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5113,10 +5198,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             drop(_sample);
             self.drew(list, self.draw_pipeline());
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[0] += 1;
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[2] += 1;
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5221,10 +5306,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             drop(_sample);
             self.drew(list, self.draw_pipeline());
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[0] += 1;
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[2] += 1;
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5297,6 +5382,7 @@ impl State {
             crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.host_params[1].clear();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
             table,
@@ -5515,6 +5601,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.host_params[1].clear();
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -5611,9 +5698,9 @@ impl State {
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[1] += 1;
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.local_ops[0] += 1;
         }
         true
     }
