@@ -825,12 +825,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
+        let mut full_uav = false;
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
+            full_uav = true;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        } else if host.iter().any(|b| b.kind == 2 && b.first.is_null()) {
+            full_uav = true;
+        }
+        if full_uav {
+            with_state(this, |_, state| state.synced_all());
         }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1514,7 +1521,7 @@ extern "system" fn clear_rtv(
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
+                list.list.barriers(&[crate::host::transition(
                     texture,
                     State(before as i32),
                     State(RENDER_TARGET as i32),
@@ -1522,6 +1529,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        with_state(this, |_, state| state.gpu_ran(crate::waits::DRAWS));
         // A clear writes the target too: the phone camera's photo may only be
         // cleared before a copy or a draw, and its pixels must reach title
         // memory all the same.
@@ -1580,6 +1588,7 @@ extern "system" fn clear_dsv(
                 rects,
             )
         };
+        with_state(this, |_, state| state.gpu_ran(crate::waits::DRAWS));
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -1731,6 +1740,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
+            with_state(this, |_, state| state.synced_all());
             // SAFETY: the same layout; no resource named.
             let barrier =
                 unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
@@ -2290,11 +2300,17 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         match precise {
             Some(precise) => {
-                with_state(this, |_, state| state.synced(asked.stages()));
-                unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
+                let mut need = asked.stages();
+                with_state(this, |_, state| {
+                    need = state.filter_barrier(asked).unwrap_or(0);
+                });
+                if need == 0 {
+                    return;
+                }
+                unsafe { crate::waits::record(precise, &crate::waits::barrier(need, asked)) };
             }
             None => {
-                with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+                with_state(this, |_, state| state.synced_all());
                 let barrier =
                     unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 unsafe { list.list.barriers(&[barrier]) };

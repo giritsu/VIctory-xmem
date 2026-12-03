@@ -4,7 +4,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 pub(crate) const COMPUTE: u8 = 1;
 pub(crate) const DRAWS: u8 = 2;
 pub(crate) const SHADERS: u8 = COMPUTE | DRAWS;
-const UNNAMED: u8 = 4;
+const UNNAMED: u16 = 1 << 2;
+const AFTER_COMPUTE: u16 = 1 << 3;
+const AFTER_DRAWS: u16 = 1 << 4;
+const NEEDS_MEMORY: u16 = 1 << 5;
+const ALL_BITS: u16 = (SHADERS as u16) | UNNAMED | AFTER_COMPUTE | AFTER_DRAWS | NEEDS_MEMORY;
 
 const GLOBAL: u32 = 0;
 const TEXTURE: u32 = 1;
@@ -28,16 +32,17 @@ struct Scope {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Asked(u8);
+pub(crate) struct Asked(u16);
 
 impl Asked {
-    pub(crate) const ALL: Asked = Asked(SHADERS | UNNAMED);
+    pub(crate) const ALL: Asked =
+        Asked((SHADERS as u16) | UNNAMED | AFTER_COMPUTE | AFTER_DRAWS | NEEDS_MEMORY);
 
     pub(crate) unsafe fn of(count: u32, groups: *const u8) -> Asked {
         if groups.is_null() || count > MOST {
             return Asked::ALL;
         }
-        let mut asked = 0;
+        let mut asked = 0u16;
         for g in 0..count as usize {
             let group = unsafe { groups.cast::<Group>().add(g).read_unaligned() };
             let stride = match group.kind {
@@ -70,24 +75,41 @@ impl Asked {
     }
 
     pub(crate) fn from_word(word: u64) -> Asked {
-        Asked(word as u8 & (SHADERS | UNNAMED))
+        Asked((word as u16) & ALL_BITS)
     }
 
     pub(crate) fn stages(self) -> u8 {
-        self.0 & SHADERS
+        (self.0 as u8) & SHADERS
     }
 
     pub(crate) fn named(self) -> bool {
         self.0 & UNNAMED == 0
     }
+
+    pub(crate) fn after_compute(self) -> bool {
+        self.0 & AFTER_COMPUTE != 0
+    }
+
+    pub(crate) fn after_draws(self) -> bool {
+        self.0 & AFTER_DRAWS != 0
+    }
+
+    pub(crate) fn after_all_shading(self) -> bool {
+        self.0 & (AFTER_COMPUTE | AFTER_DRAWS) == (AFTER_COMPUTE | AFTER_DRAWS)
+    }
+
+    pub(crate) fn needs_memory(self) -> bool {
+        self.0 & NEEDS_MEMORY != 0
+    }
 }
 
-fn waited(kind: u32, scope: Scope) -> u8 {
+fn waited(kind: u32, scope: Scope) -> u16 {
     const NONE: u32 = 0;
     const NO_ACCESS: u32 = 0x8000_0000;
     const UNORDERED: u32 = 0x10;
     const DRAWING: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
-    const COMPUTING: u32 = 0x80 | 0x800;
+    const COMPUTE_BIT: u32 = 0x80;
+    const COMPUTING: u32 = COMPUTE_BIT | 0x800;
     const SHADING: u32 = 0x1000 | 0x2000;
     const READS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
     if scope.sync_before == NONE || scope.access_before == NO_ACCESS {
@@ -106,16 +128,32 @@ fn waited(kind: u32, scope: Scope) -> u8 {
         }
     }
     if scope.sync_before & !(DRAWING | COMPUTING | SHADING) != 0 {
-        return SHADERS | UNNAMED;
+        return Asked::ALL.0;
     }
-    let mut stages = 0;
+    let mut bits = 0u16;
     if scope.sync_before & (COMPUTING | SHADING) != 0 {
-        stages |= COMPUTE;
+        bits |= u16::from(COMPUTE);
     }
     if scope.sync_before & (DRAWING | SHADING) != 0 {
-        stages |= DRAWS;
+        bits |= u16::from(DRAWS);
     }
-    stages
+    // Pure WAR (read -> write) needs only an execution dependency (`VK_ACCESS_2_NONE`),
+    // avoiding GPU L1/L2 cache writeback/invalidation.
+    if !reads(scope.access_before) {
+        bits |= NEEDS_MEMORY;
+    }
+    // Narrow SyncAfter only when explicitly compute-only; otherwise keep
+    // ALL_SHADING (never emit EXECUTE_INDIRECT here, which triggers expensive
+    // PFP_SYNC_ME stalls in vkd3d-proton, and never fall back to legacy UAV_BARRIER
+    // on sync_after).
+    if scope.sync_after == COMPUTE_BIT {
+        bits |= AFTER_COMPUTE;
+    } else if scope.sync_after != 0 && scope.sync_after & !DRAWING == 0 {
+        bits |= AFTER_DRAWS;
+    } else {
+        bits |= AFTER_COMPUTE | AFTER_DRAWS;
+    }
+    bits
 }
 
 #[cfg(windows)]
@@ -151,6 +189,47 @@ pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
         SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
         AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    }
+}
+
+/// Builds a minimal D3D12 Enhanced Global Barrier for `stages_before` (already
+/// narrowed to active/dirty stages on this command list) and the target scope
+/// in `asked`: execution-only (`NO_ACCESS`) for pure WAR hazards, and scoped
+/// `SyncAfter` (compute-only or draws-only when explicit).
+#[cfg(windows)]
+pub(crate) fn barrier(stages_before: u8, asked: Asked) -> D3D12_GLOBAL_BARRIER {
+    let mut before = 0;
+    if stages_before & COMPUTE != 0 {
+        before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+    }
+    if stages_before & DRAWS != 0 {
+        before |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
+    }
+    let after = if asked.after_all_shading() {
+        D3D12_BARRIER_SYNC_ALL_SHADING.0
+    } else if asked.after_compute() {
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+    } else if asked.after_draws() {
+        D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+    } else {
+        D3D12_BARRIER_SYNC_ALL_SHADING.0
+    };
+    let (access_before, access_after) = if !asked.needs_memory() {
+        (
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+        )
+    } else {
+        (
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        )
+    };
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(before),
+        SyncAfter: D3D12_BARRIER_SYNC(after),
+        AccessBefore: access_before,
+        AccessAfter: access_after,
     }
 }
 

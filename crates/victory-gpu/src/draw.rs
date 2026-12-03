@@ -515,6 +515,11 @@ pub(crate) struct State {
     index_stamp: u32,
     vertex_set: Option<(u32, u32)>,
     index_set: Option<u32>,
+    /// Inverted per-list GPU stage clean masks (`0` = dirty/unknown from earlier
+    /// lists, bit set = already drained on this list since last shader of that
+    /// stage). Default `0` is conservatively dirty.
+    gpu_exec_clean: u8,
+    gpu_mem_clean: u8,
 }
 
 impl Drop for State {
@@ -1127,6 +1132,8 @@ impl State {
         self.host_params[0].clear();
         self.host_params[1].clear();
         self.host_heaps = [usize::MAX; 2];
+        self.gpu_exec_clean = 0;
+        self.gpu_mem_clean = 0;
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1366,6 +1373,8 @@ impl State {
         self.host_params[0].clear();
         self.host_params[1].clear();
         self.host_heaps = [0; 2];
+        self.gpu_exec_clean = 0;
+        self.gpu_mem_clean = 0;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -5347,9 +5356,16 @@ impl State {
 }
 
 impl State {
+    /// Marks GPU `stages` as having executed on this list since the last barrier.
+    pub(crate) fn gpu_ran(&mut self, stages: u8) {
+        self.gpu_exec_clean &= !stages;
+        self.gpu_mem_clean &= !stages;
+    }
+
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.gpu_ran(crate::waits::COMPUTE);
         match &mut self.batch {
             Some(batch) => batch.wrote |= crate::waits::COMPUTE,
             batch => *batch = None,
@@ -5359,6 +5375,7 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
+        self.gpu_ran(crate::waits::DRAWS);
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
@@ -5384,6 +5401,40 @@ impl State {
         if self.batch.as_ref().is_some_and(|b| b.wrote & stages != 0) {
             self.batch = None;
         }
+    }
+
+    /// A full legacy UAV barrier was recorded on this list.
+    pub(crate) fn synced_all(&mut self) {
+        self.synced(crate::waits::SHADERS);
+        self.gpu_exec_clean = crate::waits::SHADERS;
+        self.gpu_mem_clean = crate::waits::SHADERS;
+    }
+
+    /// Narrows a precise enhanced barrier `asked` to stages actually dirty on
+    /// this command list. Returns `None` if all requested dependencies are
+    /// already satisfied by an earlier barrier with no intervening work.
+    pub(crate) fn filter_barrier(&mut self, asked: crate::waits::Asked) -> Option<u8> {
+        let before = asked.stages();
+        if before == 0 {
+            return None;
+        }
+        let dirty = if asked.needs_memory() {
+            (!self.gpu_mem_clean | !self.gpu_exec_clean) & crate::waits::SHADERS
+        } else {
+            !self.gpu_exec_clean & crate::waits::SHADERS
+        };
+        let need = before & dirty;
+        if need == 0 {
+            return None;
+        }
+        self.synced(need);
+        if asked.after_all_shading() {
+            self.gpu_exec_clean |= need;
+            if asked.needs_memory() {
+                self.gpu_mem_clean |= need;
+            }
+        }
+        Some(need)
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
@@ -5413,6 +5464,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.host_params[1].clear();
+        self.gpu_ran(crate::waits::COMPUTE);
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
             table,
@@ -5632,6 +5684,7 @@ impl State {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 self.host_params[1].clear();
+                self.gpu_ran(crate::waits::COMPUTE);
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
