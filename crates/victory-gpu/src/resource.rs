@@ -3796,6 +3796,47 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     Some(placed)
 }
 
+/// Drops cached `PLACED_TEXTURES` entries whose base address lies in
+/// `[at, at + len)` when the runtime unmaps those pages. Removing them from
+/// `PLACED_TEXTURES` ensures `placed_twins` (`VICTORY_PLACED_COPIED`) never
+/// copies a newly allocated texture into stale views from a previous
+/// allocation at the same address, while existing holders keep their own
+/// `Placed` reference safely until released.
+#[cfg(windows)]
+pub(crate) fn placed_remapped(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = at as u64;
+    let end = at.saturating_add(len) as u64;
+    let removed: Vec<Placed> = {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, [u32; 14])> = map
+            .range((start, [0; 14])..(end, [0; 14]))
+            .filter(|&(_, &v)| fills(&resource(v as This).desc))
+            .map(|(&k, _)| k)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        keys.into_iter()
+            .filter_map(|k| map.remove(&k).map(Placed))
+            .collect()
+    };
+    let count = removed.len();
+    drop(removed);
+    static EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let total =
+        EVICTED.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed) + count as u64;
+    if total <= 8 || total.is_power_of_two() {
+        tracing::info!(
+            count,
+            total,
+            "removed stale placed texture entries on memory unmap"
+        );
+    }
+}
+
 pub(crate) extern "system" fn create_placed(
     _: This,
     heap: This,

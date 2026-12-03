@@ -975,6 +975,31 @@ pub(crate) fn let_go_idle() {
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// Number of address-tracked entries across [`HOST_WRITTEN_AT`] and
+/// [`HOST_WRITTEN_VIEWS_AT`] for lock-free fast-path rejection on remaps.
+static HOST_WRITTEN_TRACKED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Largest byte span recorded in [`HOST_WRITTEN_AT`] or
+/// [`HOST_WRITTEN_VIEWS_AT`], used to bound `BTreeMap` overlap scans.
+static MAX_HOST_WRITTEN_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+type HostWrittenEntry = (
+    u64,
+    u32,
+    u32,
+    u32,
+    u32,
+    usize,
+    Option<Weak<crate::resource::HostTexture>>,
+);
+type WrittenViewEntry = (u64, usize, Option<Weak<crate::resource::HostTexture>>);
+
+/// Placed views marked via [`host_written_view`] (`VICTORY_PLACED_COPIED`),
+/// indexed by title virtual address so memory remaps and stream overwrites can
+/// invalidate stale GPU-written state when the title recycles an address.
+static HOST_WRITTEN_VIEWS_AT: Mutex<std::collections::BTreeMap<u64, Vec<WrittenViewEntry>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
@@ -994,7 +1019,8 @@ pub(crate) fn host_written(resource: This) {
         };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
+            let weak = crate::resource::made_copy(resource).map(|c| Arc::downgrade(&c));
+            let replaced = HOST_WRITTEN_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(
@@ -1006,16 +1032,21 @@ pub(crate) fn host_written(resource: This) {
                         words[7],
                         words[8],
                         resource as usize,
+                        weak.clone(),
                     ),
                 );
+            if replaced.is_none() {
+                HOST_WRITTEN_TRACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            MAX_HOST_WRITTEN_BYTES.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
             if crate::resource::placed_copied()
-                && let Some(copy) = crate::resource::made_copy(resource)
+                && let Some(weak) = weak
             {
                 COPY_ORIGINS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get_or_insert_with(HashMap::new)
-                    .insert(at as u64, (resource as usize, words, Arc::downgrade(&copy)));
+                    .insert(at as u64, (resource as usize, words, weak));
             }
         }
     }
@@ -1024,7 +1055,7 @@ pub(crate) fn host_written(resource: This) {
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
+static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, HostWrittenEntry>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 /// A texture the title placed at `address` (description words `desc`) was
@@ -1039,9 +1070,9 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
         map.range(..=address)
             .next_back()
             .filter(|(at, d)| address < **at + d.0)
-            .map(|(at, d)| (*at, *d))
+            .map(|(at, d)| (*at, (d.0, d.1, d.2, d.3, d.4)))
     };
-    if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
+    if let Some((at, (bytes, width, height, layers_levels, format))) = hit {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
             tracing::warn!(
@@ -1070,9 +1101,233 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// at that address the title copies into stays the one the views placed
 /// there read.
 pub(crate) fn host_written_view(view: This) {
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    set.get_or_insert_with(Default::default)
-        .insert(view as usize);
+    {
+        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        set.get_or_insert_with(Default::default)
+            .insert(view as usize);
+    }
+    if let Some((at, desc)) = crate::resource::texture_memory(view) {
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe {
+            std::ptr::from_ref(&desc)
+                .cast::<[u32; 14]>()
+                .read_unaligned()
+        };
+        let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
+        if !at.is_null() && bytes > 0 {
+            let weak = crate::resource::made_copy(view).map(|c| Arc::downgrade(&c));
+            let mut map = HOST_WRITTEN_VIEWS_AT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let list = map.entry(at as u64).or_default();
+            if let Some(existing) = list.iter_mut().find(|entry| entry.1 == view as usize) {
+                existing.0 = bytes;
+                existing.2 = weak;
+            } else {
+                list.push((bytes, view as usize, weak));
+                HOST_WRITTEN_TRACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            MAX_HOST_WRITTEN_BYTES.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Clears GPU-written tracking and staging/holds caches for invalidated
+/// resources and placed views without holding multiple locks at once.
+fn clear_written_state(
+    resources: &[usize],
+    weaks: Vec<Option<Weak<crate::resource::HostTexture>>>,
+    why: &'static str,
+) {
+    if resources.is_empty() {
+        return;
+    }
+    {
+        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = set.as_mut() {
+            for &res in resources {
+                set.remove(&res);
+            }
+        }
+    }
+    {
+        let mut twins = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(twins) = twins.as_mut() {
+            for &res in resources {
+                twins.remove(&res);
+            }
+        }
+    }
+    {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = map.as_mut() {
+            for &res in resources {
+                map.remove(&res);
+            }
+        }
+    }
+    for weak in weaks.into_iter().flatten() {
+        if let Some(copy) = weak.upgrade() {
+            copy.gpu_written.clear();
+            *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    static CLEARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let total = CLEARED.fetch_add(resources.len() as u64, std::sync::atomic::Ordering::Relaxed)
+        + resources.len() as u64;
+    if total <= 8 || total.is_power_of_two() {
+        tracing::info!(
+            count = resources.len(),
+            total,
+            why,
+            "cleared stale GPU-written texture state on memory recycle"
+        );
+    }
+}
+
+/// The runtime unmapped or remapped `[at, at + len)`: any GPU-copied texture
+/// or `VICTORY_PLACED_COPIED` placed view overlapping that range no longer
+/// owns those virtual pages, so drop its `HOST_WRITTEN`/`COPY_ORIGINS`/
+/// `gpu_written` state so recycled addresses upload fresh title memory.
+pub(crate) fn remapped(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if len == 0 || HOST_WRITTEN_TRACKED.load(Relaxed) == 0 {
+        return;
+    }
+    let start = at as u64;
+    let end = at.saturating_add(len) as u64;
+    let lo = start.saturating_sub(MAX_HOST_WRITTEN_BYTES.load(Relaxed));
+    let mut bases = Vec::new();
+    let mut resources = Vec::new();
+    let mut weaks = Vec::new();
+    {
+        let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let hit: Vec<u64> = map
+            .range(lo..end)
+            .filter(|&(&base, d)| base.saturating_add(d.0) > start)
+            .map(|(&base, _)| base)
+            .collect();
+        for base in hit {
+            if let Some(entry) = map.remove(&base) {
+                HOST_WRITTEN_TRACKED.fetch_sub(1, Relaxed);
+                bases.push(base);
+                resources.push(entry.5);
+                weaks.push(entry.6);
+            }
+        }
+    }
+    if !bases.is_empty() {
+        let mut origins = COPY_ORIGINS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(origins) = origins.as_mut() {
+            for base in &bases {
+                origins.remove(base);
+            }
+        }
+    }
+    {
+        let mut views = HOST_WRITTEN_VIEWS_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = views
+            .range(lo..end)
+            .filter(|&(&base, list)| {
+                list.iter()
+                    .any(|&(bytes, _, _)| base.saturating_add(bytes) > start)
+            })
+            .map(|(&base, _)| base)
+            .collect();
+        for base in keys {
+            let mut empty = false;
+            if let Some(list) = views.get_mut(&base) {
+                let mut i = 0;
+                while i < list.len() {
+                    if base.saturating_add(list[i].0) > start {
+                        let (_, res, weak) = list.swap_remove(i);
+                        HOST_WRITTEN_TRACKED.fetch_sub(1, Relaxed);
+                        resources.push(res);
+                        weaks.push(weak);
+                    } else {
+                        i += 1;
+                    }
+                }
+                empty = list.is_empty();
+            }
+            if empty {
+                views.remove(&base);
+            }
+        }
+    }
+    clear_written_state(&resources, weaks, "remap");
+}
+
+/// DirectStorage or kernel file I/O wrote new title texture bytes into
+/// `[at, at + len)`: invalidate any `VICTORY_PLACED_COPIED` placed view in
+/// that range whose originating copy-destination texture is no longer alive
+/// in [`HOST_WRITTEN_AT`] (so active mip-upgrade small-mip copies remain
+/// protected while recycled memory uploads fresh disk textures).
+pub(crate) fn stream_written(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if len == 0 || HOST_WRITTEN_TRACKED.load(Relaxed) == 0 {
+        return;
+    }
+    let start = at as u64;
+    let end = at.saturating_add(len) as u64;
+    let lo = start.saturating_sub(MAX_HOST_WRITTEN_BYTES.load(Relaxed));
+    let candidates: Vec<(u64, usize)> = {
+        let views = HOST_WRITTEN_VIEWS_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (&base, list) in views.range(lo..end) {
+            for &(bytes, res, _) in list {
+                if base.saturating_add(bytes) > start {
+                    out.push((base, res));
+                }
+            }
+        }
+        out
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let stale: Vec<(u64, usize)> = {
+        let live = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        candidates
+            .into_iter()
+            .filter(|&(base, _)| {
+                !live
+                    .range(..=base)
+                    .next_back()
+                    .is_some_and(|(&at, d)| base < at.saturating_add(d.0))
+            })
+            .collect()
+    };
+    if stale.is_empty() {
+        return;
+    }
+    let mut resources = Vec::with_capacity(stale.len());
+    let mut weaks = Vec::with_capacity(stale.len());
+    {
+        let mut views = HOST_WRITTEN_VIEWS_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (base, res) in stale {
+            let mut empty = false;
+            if let Some(list) = views.get_mut(&base) {
+                if let Some(pos) = list.iter().position(|entry| entry.1 == res) {
+                    let (_, r, weak) = list.swap_remove(pos);
+                    HOST_WRITTEN_TRACKED.fetch_sub(1, Relaxed);
+                    resources.push(r);
+                    weaks.push(weak);
+                }
+                empty = list.is_empty();
+            }
+            if empty {
+                views.remove(&base);
+            }
+        }
+    }
+    clear_written_state(&resources, weaks, "stream");
 }
 
 /// Whether the host GPU wrote `resource` by a copy or resolve
@@ -1092,21 +1347,43 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
+    drop(map);
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     let written = set.as_mut().is_some_and(|set| set.remove(&resource));
+    drop(set);
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
     if written {
-        HOST_WRITTEN_AT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, d| d.5 != resource);
+        {
+            let mut at = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            let before = at.len();
+            at.retain(|_, d| d.5 != resource);
+            let removed = before - at.len();
+            if removed != 0 {
+                HOST_WRITTEN_TRACKED.fetch_sub(removed, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if let Some(map) = COPY_ORIGINS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
             map.retain(|_, origin| origin.0 != resource);
+        }
+        {
+            let mut views = HOST_WRITTEN_VIEWS_AT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut removed = 0usize;
+            views.retain(|_, list| {
+                let before = list.len();
+                list.retain(|entry| entry.1 != resource);
+                removed += before - list.len();
+                !list.is_empty()
+            });
+            if removed != 0 {
+                HOST_WRITTEN_TRACKED.fetch_sub(removed, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
@@ -1394,6 +1671,15 @@ impl GpuWritten {
     fn submitted_of(&self, first: u32, count: usize) -> u64 {
         let written = self.submitted.load(std::sync::atomic::Ordering::Relaxed);
         written.checked_shr(first).unwrap_or(0) & low_bits(count)
+    }
+
+    /// Clears recorded and submitted GPU-written bits when the underlying
+    /// title memory has been remapped or recycled for a new texture.
+    pub(crate) fn clear(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.recorded.store(0, Relaxed);
+        self.submitted.store(0, Relaxed);
+        self.whole_from.store(self.levels, Relaxed);
     }
 }
 

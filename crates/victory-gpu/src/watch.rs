@@ -2791,6 +2791,8 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
                 PUBLISHED.clear(block);
             }
         }
+        drop(g);
+        crate::texture::stream_written(at, len);
     }
     crate::descriptor::host::remapped(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
@@ -2838,6 +2840,7 @@ pub fn stream_completed(at: usize, len: usize) {
         return;
     }
     writing(at, len);
+    crate::texture::stream_written(at, len);
     crate::inplace::texture_write(at, len, "storage");
 }
 
@@ -2988,6 +2991,7 @@ pub fn title_memory_remapping() -> Remapping {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    crate::texture::remapped(at, len);
     open(
         &mut title_memory_changed(at, len),
         at,
@@ -3002,6 +3006,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    crate::texture::remapped(at, len);
+    crate::resource::placed_remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
