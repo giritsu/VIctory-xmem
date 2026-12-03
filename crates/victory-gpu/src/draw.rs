@@ -478,9 +478,17 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<
+        (usize, u64),
+        RootSlot,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<
+        (usize, u64),
+        RootSlot,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     scanned: std::collections::HashMap<
@@ -493,7 +501,11 @@ pub(crate) struct State {
         (u64, usize, bool),
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
-    root_side: std::collections::HashMap<u64, u64>,
+    root_side: std::collections::HashMap<
+        u64,
+        u64,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
     counts: [u32; 6],
     /// Per-list batch of DRAWN, DISPATCHED, DROPPED flushed in `counted()` to avoid
     /// ~10k/frame cross-core atomic cache-line bouncing across `list::thin` threads.
@@ -2508,6 +2520,24 @@ impl State {
             else {
                 continue;
             };
+            if !group.has_uav && group.indexed.is_empty() {
+                let tested = TESTED_DEPTH.get();
+                let key = (
+                    table,
+                    std::ptr::from_ref(group) as usize,
+                    STORES.get(),
+                    tested.0,
+                );
+                if let Some(&(epoch, offset, depth)) = self.scanned.get(&key)
+                    && epoch == list.epoch()
+                {
+                    if depth {
+                        TESTED_DEPTH.set((tested.0, true));
+                    }
+                    made.push((group.slot, offset));
+                    continue;
+                }
+            }
             if self.heap_of(table).is_some_and(|heap| heap.samplers()) {
                 for u in &group.entries {
                     self.table_entry(list, u, compute);

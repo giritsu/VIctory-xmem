@@ -123,7 +123,9 @@ static VERSION_COUNTS: [std::sync::atomic::AtomicU64; 4] =
 /// Frames between two hashes of a guarded texture nothing told a write of:
 /// the audit of the guards. No run has found a change by it (the play logs
 /// and the bench count them: `texture_unguarded_changes`, "audit misses").
-const AUDIT_FRAMES: u64 = 120;
+/// 600 frames (~20-25s) matches `HOST_READ_QUIET` and avoids periodic multi-tens-of-MB
+/// re-hash bursts during fast world streaming.
+const AUDIT_FRAMES: u64 = 600;
 
 // SAFETY: the staging mapping is written only at submission, under
 // `last`'s lock; the title memory is only read.
@@ -854,8 +856,8 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
             f(&mut read[..size])
         });
     }
-    type Pair = std::sync::Mutex<[Option<Box<[u8]>>; 2]>;
-    static BINS: [Pair; 8] = [const { Pair::new([None, None]) }; 8];
+    type Bin = std::sync::Mutex<[Option<Box<[u8]>>; 6]>;
+    static BINS: [Bin; 8] = [const { Bin::new([const { None }; 6]) }; 8];
     if size > 16 << 20 {
         return f(&mut vec![0; size]);
     }
@@ -1712,6 +1714,47 @@ impl Staging {
             *dst = (lo, hi, version, sealed);
         }
         last.levels.resize(self.footprints.len(), Level::default());
+        let mut need = 0u32;
+        let mut same_mask = 0u32;
+        let mut skipped = 0u64;
+        for (i, (&(lo, hi, version, sealed), level)) in
+            parts.iter().zip(&last.levels).enumerate()
+        {
+            let first = (start + lo) >> 16;
+            let end = (start + hi).div_ceil(1 << 16);
+            let w = written.partition_point(|&(page, _)| page < first);
+            let clean = previous != 0
+                && written[w..]
+                    .iter()
+                    .take_while(|&&(page, _)| page < end)
+                    .all(|&(_, at)| at <= previous);
+            let same = sealed
+                && clean
+                && !level.blind
+                && level.version == version
+                && level.hash.is_some();
+            if same {
+                same_mask |= 1u32 << i;
+                if frame.saturating_sub(level.checked) < AUDIT_FRAMES {
+                    skipped += (hi - lo) as u64;
+                    continue;
+                }
+            }
+            need |= 1u32 << i;
+        }
+        if skipped != 0 {
+            VERSION_COUNTS[0].fetch_add(skipped, Relaxed);
+        }
+        if need == 0 {
+            last.hash = if self.footprints.len() == 1 && parts[0].0 == 0 && parts[0].1 == self.read {
+                last.levels[0].hash
+            } else {
+                None
+            };
+            last.print = 0;
+            last.partial = None;
+            return Levels::Done(0);
+        }
         let mut dirty = 0u32;
         let mut bytes = 0;
         let mut cached = None;
@@ -1719,23 +1762,10 @@ impl Staging {
             for (i, (&(lo, hi, version, sealed), level)) in
                 parts.iter().zip(&mut last.levels).enumerate()
             {
-                let first = (start + lo) >> 16;
-                let end = (start + hi).div_ceil(1 << 16);
-                let w = written.partition_point(|&(page, _)| page < first);
-                let clean = previous != 0
-                    && written[w..]
-                        .iter()
-                        .take_while(|&&(page, _)| page < end)
-                        .all(|&(_, at)| at <= previous);
-                let same = sealed
-                    && clean
-                    && !level.blind
-                    && level.version == version
-                    && level.hash.is_some();
-                if same && frame.saturating_sub(level.checked) < AUDIT_FRAMES {
-                    VERSION_COUNTS[0].fetch_add((hi - lo) as u64, Relaxed);
+                if need & (1u32 << i) == 0 {
                     continue;
                 }
+                let same = same_mask & (1u32 << i) != 0;
                 if cached != Some((lo, hi)) {
                     crate::um::residency::keep_in_ram(start + lo, hi - lo);
                     crate::host::copy_mapped(

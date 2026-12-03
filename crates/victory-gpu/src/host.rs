@@ -1198,7 +1198,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<ByCopy<TwinUse>>,
     /// Depth planes used, since the last draw or dispatch was prepared,
     /// before the pass that gives them their twin's contents
     /// ([`HostList::twin_use`]): the pass is recorded before that draw or
@@ -1348,8 +1348,7 @@ fn preludes_sent(sent: Vec<Pooled>, fence: u64, completed: u64) {
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States =
-    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -2175,8 +2174,8 @@ struct Deferred {
     filled:
         std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
-    texture_aliases: std::collections::HashMap<usize, usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    texture_aliases: ByCopy<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2232,6 +2231,64 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+    }
+
+    /// Clears all per-recording entries while retaining collection capacity
+    /// across list resets (shrinking only outliers so memory stays bounded).
+    fn clear(&mut self) {
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.upload_bytes = 0;
+        self.copies.clear();
+        if self.copies.capacity() > 4096 {
+            self.copies.shrink_to(256);
+        }
+        self.uploads.clear();
+        self.kept.clear();
+        if self.kept.capacity() > 2048 {
+            self.kept.shrink_to(128);
+        }
+        self.bound.clear();
+        if self.bound.capacity() > 2048 {
+            self.bound.shrink_to(128);
+        }
+        self.placed.clear();
+        if self.placed.capacity() > 2048 {
+            self.placed.shrink_to(128);
+        }
+        self.refreshed.clear();
+        if self.refreshed.capacity() > 4096 {
+            self.refreshed.shrink_to(256);
+        }
+        self.gpu_written.clear();
+        if self.gpu_written.capacity() > 4096 {
+            self.gpu_written.shrink_to(256);
+        }
+        self.placed_writes.clear();
+        if self.placed_writes.capacity() > 4096 {
+            self.placed_writes.shrink_to(256);
+        }
+        self.page_writes = write_pages::Recording::default();
+        self.filled.clear();
+        if self.filled.capacity() > 2048 {
+            self.filled.shrink_to(128);
+        }
+        self.textures.clear();
+        if self.textures.capacity() > 2048 {
+            self.textures.shrink_to(128);
+        }
+        self.texture_aliases.clear();
+        self.writes.clear();
+        self.backs.clear();
+        self.after_gpu.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.copied_into.clear();
+        self.grown_copies.clear();
+        self.placed_views.clear();
+        self.placed_view_copies.clear();
+        self.indirect_readable = 0;
     }
 }
 
@@ -3923,8 +3980,8 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        // `late_helper` resets landed lists off the submitting thread whenever
+        // `relay_land` wakes `LINE_MOVED`.
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -4073,10 +4130,15 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sweep_interval = if crate::resource::room_percent() < 90 {
+            4000
+        } else {
+            1500
+        };
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_interval {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(WHY_SYNC);
@@ -4102,23 +4164,16 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let settled = std::time::Duration::ZERO;
-        // One write-watch asking for everything the submission refreshes:
-        // per copy, the span of its refreshed ranges.
+        // Single pass over the submission's lists: gathers both the buffer
+        // spans and textures for `refresh_spans` and the write-watch ranges
+        // for `ask_once`.
+        let (front_spans, front_due, planning) = batch.gather_front(runs);
         {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
-                    }
-                }
-            }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            let ranges: Vec<(usize, usize)> = front_spans
+                .iter()
+                .filter(|(shadow, _, _)| shadow.asked_ahead())
+                .map(|&(_, from, to)| (from, to))
+                .collect();
             #[cfg(feature = "diagnostics")]
             SPLIT[split::FIND].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -4131,7 +4186,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let feed_steps = spans::milestone();
         stage.next("submit: refreshes");
-        batch.refresh_front(runs);
+        batch.refresh_spans(front_spans, front_due, planning);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
         for list in runs {
@@ -4691,7 +4746,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear();
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5136,7 +5191,7 @@ impl HostList {
         let mut aliasing = Vec::new();
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
+        let mut copying: ByCopy<u32> = ByCopy::default();
         for (depth, twin, colour) in &syncs {
             let (from, to) = if *colour {
                 (depth, &twin.colour)
@@ -5406,6 +5461,7 @@ impl HostList {
     }
 
     /// Notes a pipeline the list binds.
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn used_pipeline(&self, name: &str) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
@@ -6339,7 +6395,7 @@ struct Batch {
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -6501,9 +6557,18 @@ impl Batch {
         self.textures.clear();
     }
 
-    /// Before the steps of `runs`: the copies they refresh are brought up to
-    /// date, each once, and their textures.
-    fn refresh_front(&mut self, runs: &[&HostList]) {
+    /// Gathers the merged buffer refresh spans and due textures across `runs`
+    /// in a single pass, so `submit()` can derive `watch::ask_once` ranges from
+    /// the same scan before calling [`Batch::refresh_spans`].
+    #[allow(clippy::type_complexity)]
+    fn gather_front(
+        &mut self,
+        runs: &[&HostList],
+    ) -> (
+        Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        Vec<std::sync::Arc<crate::texture::Staging>>,
+        crate::timeline::Span,
+    ) {
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
         // Renderer port #6: each list's part made on the threads beside, and
@@ -6554,22 +6619,36 @@ impl Batch {
                 }
             }
             let spans = join_fronts(fronts.iter());
-            self.refresh_spans(spans, due, planning);
-            return;
+            return (spans, due, planning);
         }
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        // Single-pass direct span merging (avoids intermediate `touches` Vec,
+        // duplicate `ByCopy` HashMap, and redundant `Arc::clone`s).
+        let mut at: ByCopy<usize> = ByCopy::default();
+        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+        let mut last_key = 0usize;
+        let mut last_idx = 0usize;
         for list in runs {
-            let mut last = 0;
             for step in &list.deferred().copies {
                 match step {
-                    Step::Refresh(shadow, at, len) => {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        if key != last {
-                            copies.entry(key).or_insert_with(|| shadow.clone());
-                            last = key;
+                    Step::Refresh(shadow, from, len) => {
+                        if *len == 0 {
+                            continue;
                         }
-                        touches.push((key, *at, *at + *len));
+                        let end = *from + *len;
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let i = if key == last_key && !spans.is_empty() {
+                            last_idx
+                        } else {
+                            let idx = *at.entry(key).or_insert_with(|| {
+                                spans.push((shadow.clone(), usize::MAX, 0));
+                                spans.len() - 1
+                            });
+                            last_key = key;
+                            last_idx = idx;
+                            idx
+                        };
+                        let span = &mut spans[i];
+                        (span.1, span.2) = (span.1.min(*from), span.2.max(end));
                     }
                     Step::Texture(upload) => {
                         if self.texture_due(&upload.staging) {
@@ -6581,11 +6660,7 @@ impl Batch {
             }
         }
         planning.next("refreshes in front: the spans");
-        let spans: Vec<_> = front_spans(touches.into_iter())
-            .into_iter()
-            .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
-            .collect();
-        self.refresh_spans(spans, due, planning);
+        (spans, due, planning)
     }
 
     /// The rest of [`Batch::refresh_front`]: `spans` brought up to date in
@@ -6654,12 +6729,14 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2]
-            .map(|i| PREPARING[i].load(Ordering::Relaxed))
-            .iter()
-            .zip(before)
-            .map(|(now, was)| now.saturating_sub(was))
-            .collect::<Vec<_>>();
+        let summed = [
+            PREPARING[0]
+                .load(Ordering::Relaxed)
+                .saturating_sub(before[0]),
+            PREPARING[2]
+                .load(Ordering::Relaxed)
+                .saturating_sub(before[1]),
+        ];
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
