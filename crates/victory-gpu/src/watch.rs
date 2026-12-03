@@ -2861,14 +2861,28 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
     let g = guards();
-    let blocks: Vec<usize> = ranges
-        .iter()
-        .flat_map(|&(at, n)| {
-            g.protected
-                .range(at / BLOCK..(at + n).div_ceil(BLOCK))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let mut blocks = Vec::new();
+    for &(at, n) in &ranges {
+        blocks.extend(g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)));
+    }
+    #[cfg(feature = "diagnostics")]
+    ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    unguard(&g, &blocks);
+}
+
+/// Fast path of [`views_mapped`] when every page in `[at, at + len)` has no
+/// other mapped views (so no other virtual address needs to be inspected).
+pub(crate) fn views_mapped_single(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let first = at / BLOCK;
+    let last = at.saturating_add(len).div_ceil(BLOCK);
+    if !PROTECTED.any(first, last) {
+        return;
+    }
+    let g = guards();
+    let blocks: Vec<usize> = g.protected.range(first..last).collect();
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
     unguard(&g, &blocks);

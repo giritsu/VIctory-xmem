@@ -1019,7 +1019,7 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         }
         None => (0..n).map(|i| Op::new(base + i * PAGE, None)).collect(),
     };
-    if bind::apply(&mut physical, ops) {
+    if bind::apply(&mut physical, &ops) {
         address
     } else {
         std::ptr::null_mut()
@@ -1137,10 +1137,12 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
         lift_thread();
         let mut ok = found;
         let mut at = 0;
+        let mut ops: Vec<Op> = Vec::with_capacity(GROUP);
+        let mut touched = std::collections::HashSet::with_capacity(GROUP);
         while at < planned.len() {
+            ops.clear();
+            touched.clear();
             let mut physical = physical();
-            let mut ops: Vec<Op> = Vec::new();
-            let mut touched = std::collections::HashSet::new();
             for (to, slice) in &planned[at..] {
                 if ops.len() == GROUP || !touched.insert(*to) {
                     break;
@@ -1149,7 +1151,7 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
                 at += 1;
             }
             let _changing = victory_gpu::title_memory_remapping();
-            ok &= bind::apply(&mut physical, ops);
+            ok &= bind::apply(&mut physical, &ops);
         }
         ok
     })

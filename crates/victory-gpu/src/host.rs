@@ -92,6 +92,10 @@ fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, 
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Monotonic counter bumped after every `Host::queue.ExecuteCommandLists`, paired
+/// with the last generation drained via `LockCommandQueue` (`queue_drained`).
+static QUEUE_SUBMIT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUEUE_DRAIN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
@@ -3760,6 +3764,7 @@ impl Host {
                 }
                 list.Close()?;
                 self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                QUEUE_SUBMIT_GEN.fetch_add(1, Ordering::Release);
                 Ok(())
             })()
         };
@@ -4026,6 +4031,10 @@ impl Host {
     }
 
     pub(crate) fn queue_drained<T>(&self, f: impl FnOnce() -> T) -> T {
+        let epoch = QUEUE_SUBMIT_GEN.load(Ordering::Acquire);
+        if QUEUE_DRAIN_GEN.load(Ordering::Acquire) >= epoch {
+            return f();
+        }
         use windows::core::{GUID, HRESULT, Interface};
         const INTEROP: GUID = GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
         type Lock =
@@ -4048,6 +4057,7 @@ impl Host {
         unsafe {
             if lock(interop, queue).is_ok() {
                 let _ = unlock(interop, queue);
+                QUEUE_DRAIN_GEN.fetch_max(epoch, Ordering::Release);
             }
             release(interop);
         }
@@ -4273,6 +4283,7 @@ impl Host {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
+                QUEUE_SUBMIT_GEN.fetch_add(1, Ordering::Release);
                 self.queue.Signal(&self.fence, *submitted)
             };
             #[cfg(feature = "diagnostics")]
@@ -4326,6 +4337,7 @@ impl Host {
         unsafe {
             image_fence::sending(*submitted);
             self.queue.ExecuteCommandLists(&lists);
+            QUEUE_SUBMIT_GEN.fetch_add(1, Ordering::Release);
             self.card_sent();
             let waited = self
                 .queue

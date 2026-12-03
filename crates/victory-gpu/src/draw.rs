@@ -3249,7 +3249,13 @@ impl State {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-        let bake = is_bake && left > 0;
+        // Once the world is running (frame >= 1200), `bring_bake_sources` below
+        // synchronously brings every texture slot this bake draw actually
+        // samples up to date in < 1 ms. Running the legacy full-world
+        // `heap_textures` pass (65,536 slots + 12-frame lookahead, with async
+        // `texture::ahead` disabled) on every gameplay pedestrian/vehicle bake
+        // dumped 60-128 MB of unrelated city textures in 200-560 ms freezes.
+        let bake = is_bake && left > 0 && frame < 1200;
         let budget = if bake {
             // What a bake may read must be there now: up to 2 GiB.
             Some((left, 2 << 30))
@@ -3522,18 +3528,26 @@ impl State {
             user_data: 0,
             slot: 0,
         };
-        // Also within a time per pass: the pass runs on a thread that
-        // records the frame, and making and staging 192 MB of textures took
-        // 1.6-2.2 s of each of the world's first twenty frames (run 20).
-        // The rest waits for the next frames, as it does past the bytes.
-        let span = std::time::Duration::from_millis(250);
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains.
-        let (per_frame, span) = if on_time >= 1024 {
-            (per_frame * 3, span * 3)
+        // Also within a time per pass: the pass runs synchronously on a
+        // `list::thin` worker thread that records the frame, so a long pass
+        // stalls the entire frame and starves the GPU during fast city
+        // streaming. Keep normal passes at `25 ms` (override with
+        // `VICTORY_TEXTURE_PASS_MS`) so async `texture::ahead` stays steadily
+        // fed without backing up, expanding to `80 ms` only during massive
+        // initial-load backlogs (`on_time >= 2048`).
+        let base_ms = {
+            static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *MS.get_or_init(|| {
+                std::env::var("VICTORY_TEXTURE_PASS_MS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(25)
+            })
+        };
+        let (per_frame, span) = if on_time >= 2048 {
+            (per_frame * 2, std::time::Duration::from_millis(base_ms.max(80)))
         } else {
-            (per_frame, span)
+            (per_frame, std::time::Duration::from_millis(base_ms))
         };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -3627,7 +3641,7 @@ impl State {
                 let trusted = pages.is_some()
                     && prior.is_some_and(|since| since != 0)
                     && !notified
-                    && !(frame + u64::from(index)).is_multiple_of(120);
+                    && !(frame + u64::from(index)).is_multiple_of(600);
                 let (same, blank) = if trusted {
                     (true, false)
                 } else if notified {

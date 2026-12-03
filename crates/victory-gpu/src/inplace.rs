@@ -296,6 +296,48 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     crate::watch::views_mapped(section, offset, len);
 }
 
+/// Like [`title_memory_view`], but registers each 64 KiB page of the
+/// contiguous range `[at, at + len)` as its own entry in `views` (preserving
+/// per-page partial unmap behavior in [`views_gone`]) under a single lock
+/// acquisition, a single `runs` coalesce, and a single [`crate::watch`] check.
+pub fn title_memory_views_pages(at: usize, len: usize, section: usize, offset: u64) {
+    if len == 0 {
+        return;
+    }
+    let mut all_single = true;
+    {
+        let mut v = views_mut();
+        v.generation.entry(section).or_insert_with(next_version);
+        v.extend(at, at + len, section, offset);
+        let pages = len.div_ceil(K64);
+        for k in 0..pages {
+            let page_at = at + k * K64;
+            let page_len = K64.min(len - k * K64);
+            let page_off = offset + (k * K64) as u64;
+            v.views.insert(page_at, (page_len, section, page_off));
+            let page = v.pages.entry((section, page_off)).or_default();
+            page.remapped();
+            if *page.version.get_mut() != 0 {
+                OBSERVED.set(at / K64 + k);
+            }
+            let shown = &mut page.shown;
+            shown.push(page_at);
+            let count = shown.len();
+            if count != 1 {
+                all_single = false;
+                if count == 2 {
+                    v.pages_twice += 1;
+                }
+            }
+        }
+    }
+    if all_single {
+        crate::watch::views_mapped_single(at, len);
+    } else {
+        crate::watch::views_mapped(section, offset, len);
+    }
+}
+
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
