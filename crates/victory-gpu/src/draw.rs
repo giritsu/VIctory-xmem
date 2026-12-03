@@ -4215,16 +4215,16 @@ impl State {
     }
 
     /// Diagnostics: what kind of dispatch `p` is, for the stamps around it.
-    #[cfg(feature = "diagnostics")]
     fn stamp_kind(&self, p: &HostPipeline) -> crate::host::rtstamps::Kind {
         use crate::host::rtstamps::Kind;
         if crate::pipeline::is_builder(self.pipeline as This) {
             Kind::Builder
         } else if p.stages.iter().any(|s| {
-            s.translated()
-                .host
-                .root_srvs
-                .contains(&victory_shader::emit::SLOT_MEMORY)
+            let h = &s.translated().host;
+            h.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+                || h.user_data
+                    .iter()
+                    .any(|u| u.root == RootType::Other(victory_shader::emit::USER_MEMORY_CARD))
         }) {
             Kind::Walks
         } else {
@@ -4251,6 +4251,11 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             self.local_ops[2] += 1;
             crate::pipeline::note_drop(self.pipeline as This);
+            return;
+        }
+        // Selective RT Hybrid pass skip (`VICTORY_RT_HYBRID` / `VICTORY_RT_SKIP`).
+        if crate::pipeline::is_rt_skipped(self.pipeline as This) {
+            self.local_ops[2] += 1;
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
@@ -4336,15 +4341,12 @@ impl State {
         let probed = self.probe_before(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
-        #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);
         // SAFETY: an open list with everything set.
-        #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
         unsafe { list.list.Dispatch(x, y, z) };
-        #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
         if let Some((seq, written)) = probed {
@@ -4352,7 +4354,6 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "after");
-        #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
             crate::host::rtstamps::after(
                 &list.list,
@@ -5199,14 +5200,12 @@ impl State {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     // SAFETY: an open list with everything set.
-                    #[cfg(feature = "diagnostics")]
                     let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh");
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = self.draw_pipeline() {
                         self.tiled(list, p, false, false, None);
                     }
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    #[cfg(feature = "diagnostics")]
                     drop(_sample);
                     self.drew(list, self.draw_pipeline());
                     self.local_ops[0] += 1;
@@ -5422,7 +5421,6 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.follow(list, false, "before");
             // SAFETY: an open list with everything set.
-            #[cfg(feature = "diagnostics")]
             let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
             #[cfg(feature = "diagnostics")]
             if let Some(p) = self.draw_pipeline() {
@@ -5432,7 +5430,6 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            #[cfg(feature = "diagnostics")]
             drop(_sample);
             self.drew(list, self.draw_pipeline());
             self.local_ops[0] += 1;
@@ -5530,7 +5527,6 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.follow(list, false, "before");
             // SAFETY: an open list with everything set.
-            #[cfg(feature = "diagnostics")]
             let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
             #[cfg(feature = "diagnostics")]
             if let Some(p) = self.draw_pipeline() {
@@ -5540,7 +5536,6 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            #[cfg(feature = "diagnostics")]
             drop(_sample);
             self.drew(list, self.draw_pipeline());
             self.local_ops[0] += 1;
@@ -5707,6 +5702,10 @@ impl State {
         if crate::pipeline::fixed_triangle(self.pipeline as This) {
             why("fixed procedural triangle needs direct draw arguments");
             return false;
+        }
+        if kind == DISPATCH && crate::pipeline::is_rt_skipped(self.pipeline as This) {
+            self.local_ops[2] += 1;
+            return true;
         }
         let made = match kind {
             DISPATCH => crate::pipeline::host_pipeline_for_dispatch(self.pipeline as This),
@@ -5922,13 +5921,11 @@ impl State {
         self.follow(list, kind == DISPATCH, "before");
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
-        #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH {
             crate::host::rtstamps::before(&list.list)
         } else {
             None
         };
-        #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(
             || &list.list,
             if kind == DISPATCH {
@@ -5957,9 +5954,7 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
-        #[cfg(feature = "diagnostics")]
         drop(_sample);
-        #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
             crate::host::rtstamps::after(
                 &list.list,

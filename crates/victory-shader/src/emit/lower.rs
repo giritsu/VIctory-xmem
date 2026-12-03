@@ -4698,6 +4698,18 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        self.memory_with(lo, hi, guard, store, false, true)
+    }
+
+    fn memory_with(
+        &mut self,
+        lo: V,
+        hi: V,
+        guard: Option<V>,
+        store: bool,
+        uniform: bool,
+        coherent_read: bool,
+    ) -> (V, V) {
         use super::shader::{
             MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY,
             USER_MEMORY_BASE,
@@ -4740,42 +4752,46 @@ impl<'a> Lower<'a> {
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);
         let copy = self.s.m.bin(c, Bin::And, number, mask);
-        // A page without a copy: its number, at a place by the number. In a
-        // branch: the notes lie in the PC's memory, and a store there with
-        // every node of every ray would be most of what a trace does.
         let zero = k(self, 0);
-        let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
-        if let Some(g) = guard {
-            missing = self.s.m.bin(c, Bin::And, missing, g);
+        if super::memory_faults() || self.loop_probe || self.fault_tag.is_some() {
+            // A page without a copy: its number, at a power-of-2 hashed slot in
+            // 1..=(MEMORY_FAULTS/2) to avoid slow 32-bit URem division on RDNA.
+            let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+            if let Some(g) = guard {
+                missing = self.s.m.bin(c, Bin::And, missing, g);
+            }
+            let faults = self.s.root_uav_handle(SLOT_FAULTS);
+            let noting = self.begin_guarded(Some(missing));
+            let c = self.cur;
+            let k11 = k(self, 11);
+            let shifted = self.s.m.bin(c, Bin::LShr, page, k11);
+            let mixed = self.s.m.bin(c, Bin::Xor, page, shifted);
+            let slot_mask = k(self, (MEMORY_FAULTS >> 1) - 1);
+            let place = self.s.m.bin(c, Bin::And, mixed, slot_mask);
+            let one = k(self, 1);
+            let place = self.s.m.bin(c, Bin::Add, place, one);
+            let k2 = k(self, 2);
+            let place = self.s.m.bin(c, Bin::Shl, place, k2);
+            let void = self.s.t.void;
+            let mask = self.s.m.i8(1);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, place, iu, page, iu, iu, iu, mask, align],
+            );
+            if self.loop_probe {
+                self.loop_probe_missing(lo, hi);
+            }
+            if let Some(tag) = self.fault_tag {
+                let tag = self.s.m.i32(tag);
+                let slot = self.s.m.bin(self.cur, Bin::LShr, place, k2);
+                self.loop_probe_store_at(super::loop_probe::TAGS, slot, 1, 0, tag);
+            }
+            self.end_guarded(noting, &[]);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let noting = self.begin_guarded(Some(missing));
-        let c = self.cur;
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
-        );
-        if self.loop_probe {
-            self.loop_probe_missing(lo, hi);
-        }
-        if let Some(tag) = self.fault_tag {
-            let tag = self.s.m.i32(tag);
-            let slot = self.s.m.bin(self.cur, Bin::LShr, place, k2);
-            self.loop_probe_store_at(super::loop_probe::TAGS, slot, 1, 0, tag);
-        }
-        self.end_guarded(noting, &[]);
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
         let copy = if store {
@@ -4787,15 +4803,17 @@ impl<'a> Lower<'a> {
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) {
+        // refit climbs from children to parents): globally coherent on UAVs,
+        // stores, and explicit glc reads; pure SRV / non-glc scalar reads can
+        // stay cached in L0/L1.
+        let coherent = if crate::spill::is_spilled(self.x.native) && (store || coherent_read) {
             0x4000
         } else {
             0
         };
         let h = self
             .s
-            .heap_handle(c, slot, true, (11 | 0x1000 | coherent, 0));
+            .heap_handle(c, slot, !uniform, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -4803,8 +4821,9 @@ impl<'a> Lower<'a> {
     }
 
     /// The title address in the root view `src` is built around, in a program
-    /// with a spilled user-data table (`shader.rs` `USER_ROOT_ADDRESS`).
-    fn root_address(&mut self, src: &Source) -> Option<(V, V)> {
+    /// with a spilled user-data table (`shader.rs` `USER_ROOT_ADDRESS`), plus
+    /// whether the root view is a read-only SRV.
+    fn root_address(&mut self, src: &Source) -> Option<(V, V, bool)> {
         use super::shader::USER_ROOT_ADDRESS;
         let Source::Built { address, .. } = src else {
             return None;
@@ -4824,7 +4843,7 @@ impl<'a> Lower<'a> {
         }
         let lo = self.host_word(RootType::Other(USER_ROOT_ADDRESS), rp.slot, 0);
         let hi = self.host_word(RootType::Other(USER_ROOT_ADDRESS + 1), rp.slot, 0);
-        Some((lo, hi))
+        Some((lo, hi, used.kind == ResourceType::Srv))
     }
 
     /// For an access through such a root view: the raw view of the host copy
@@ -4841,7 +4860,7 @@ impl<'a> Lower<'a> {
         guard: Option<V>,
         store: bool,
     ) -> Option<(V, V)> {
-        let (lo, hi) = self.root_address(src)?;
+        let (lo, hi, is_srv) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let sum = self.s.m.bin(c, Bin::Add, lo, off);
@@ -4867,7 +4886,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
+        let (h, byte) = self.memory_with(sum, hi, guard, store, false, !is_srv);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -5094,7 +5113,7 @@ impl<'a> Lower<'a> {
             base: Operand::Scalar { code: base, .. },
             offset,
             soffset,
-            ..
+            cache,
         } = inst.fields
         else {
             return Err("a scalar load from memory");
@@ -5129,7 +5148,9 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
+            // Scalar loads have wave-uniform SGPR addresses: avoid NonUniformResourceIndex
+            // waterfall loops and only require GLC when the console instruction asked for it.
+            let (h, byte) = self.memory_with(lo, hi, None, false, true, cache.glc);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(

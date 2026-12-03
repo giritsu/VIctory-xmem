@@ -215,6 +215,14 @@ pub(crate) fn builder_bounds() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether raw-address accesses record missing 64 KiB pages into `SLOT_FAULTS`
+/// (`VICTORY_BVH_FAULTS=0`: omit the fault branch/store when unified memory is
+/// already in place). Part of the translation: the shader cache keys on it.
+pub(crate) fn memory_faults() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_BVH_FAULTS").is_none_or(|v| v != "0"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

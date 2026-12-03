@@ -91,6 +91,7 @@ fn build() -> [u8; 32] {
         for name in [
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_BVH_FAULTS",
             "VICTORY_PACK16",
             "VICTORY_ASSUME_DESCRIPTOR_STRIDE",
             "VICTORY_NAN_GUARD",

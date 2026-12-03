@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Extracted ASCII shader debug identifier (e.g. `CS_ScreenProbes_...`), if embedded.
+    pub(crate) debug_name: Option<String>,
     #[cfg(windows)]
     pub(crate) material_fields: Option<&'static [u32]>,
     container: Vec<u8>,
@@ -108,6 +110,39 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Extracts an embedded ASCII shader identifier (e.g. `CS_ScreenProbes_...`) from container bytes.
+fn extract_debug_name(stage: &'static str, bytes: &[u8]) -> Option<String> {
+    if stage != "compute" {
+        return None;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for needle in [
+        b"CS_".as_slice(),
+        b"Raytrace",
+        b"TraceShadow",
+        b"RTDistant",
+        b"ScreenProbes",
+        b"IrradianceCache",
+    ] {
+        if let Some(pos) = bytes.windows(needle.len()).position(|w| w == needle) {
+            let mut start = pos;
+            while start > 0 && is_ident(bytes[start - 1]) {
+                start -= 1;
+            }
+            let mut end = pos + needle.len();
+            while end < bytes.len() && is_ident(bytes[end]) && end - start < 128 {
+                end += 1;
+            }
+            if end - start >= 5
+                && let Ok(s) = std::str::from_utf8(&bytes[start..end])
+            {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -121,6 +156,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                debug_name: extract_debug_name(stage, bytes),
                 #[cfg(windows)]
                 material_fields: (stage == "pixel")
                     .then(|| crate::material_demand::fields(&full.to_hex()[..16]))
@@ -448,6 +484,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Skipped by `VICTORY_RT_HYBRID` or `VICTORY_RT_SKIP` (selective RT pass skip).
+    #[cfg(windows)]
+    rt_skip: bool,
     #[cfg(windows)]
     native: Option<Box<NativeGraphics>>,
 }
@@ -490,7 +529,11 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        if let Some(name) = shader.debug_name.as_deref() {
+            tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, name, "first bind");
+        } else {
+            tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        }
     }
 }
 
@@ -540,6 +583,7 @@ pub(crate) fn create_native_graphics(
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         builder: false,
+        rt_skip: false,
         native: Some(Box::new(NativeGraphics {
             key,
             state,
@@ -730,6 +774,95 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     }))
 }
 
+/// Whether a non-builder compute pipeline is selectively skipped by `VICTORY_RT_HYBRID`
+/// (1 = skip RT Reflections + RT Shadows while keeping RTGI ON; 2 = skip RT Reflections only;
+/// 3 = skip RT Shadows only) or `VICTORY_RT_SKIP` (comma-separated name substrings / 16-hex hashes).
+#[cfg(windows)]
+fn should_rt_skip(shaders: &[Arc<Shader>], builder: bool) -> bool {
+    if builder {
+        return false;
+    }
+    let [shader] = shaders else { return false };
+    if shader.stage != "compute" {
+        return false;
+    }
+    static RULES: OnceLock<Vec<String>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let mut out = Vec::new();
+        match std::env::var("VICTORY_RT_HYBRID").ok().as_deref().map(str::trim) {
+            Some("1") => {
+                for p in [
+                    "raytracevbuffer",
+                    "rayprepass",
+                    "rtreflection",
+                    "raytracedreflection",
+                    "traceshadowrays",
+                    "rtdistantshadow",
+                    "raytraceshadow",
+                    "rtshadow",
+                ] {
+                    out.push(p.to_owned());
+                }
+            }
+            Some("2") => {
+                for p in [
+                    "raytracevbuffer",
+                    "rayprepass",
+                    "rtreflection",
+                    "raytracedreflection",
+                ] {
+                    out.push(p.to_owned());
+                }
+            }
+            Some("3") => {
+                for p in [
+                    "traceshadowrays",
+                    "rtdistantshadow",
+                    "raytraceshadow",
+                    "rtshadow",
+                ] {
+                    out.push(p.to_owned());
+                }
+            }
+            _ => {}
+        }
+        if let Ok(extra) = std::env::var("VICTORY_RT_SKIP") {
+            for pat in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(pat.to_ascii_lowercase());
+            }
+        }
+        if !out.is_empty() {
+            tracing::info!(patterns = ?out, "RT hybrid/skip active for compute dispatches");
+        }
+        out
+    });
+    if rules.is_empty() {
+        return false;
+    }
+    let name_lc = shader
+        .debug_name
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let hash_lc = shader.hash.to_ascii_lowercase();
+    let matched = rules
+        .iter()
+        .any(|pat| hash_lc == *pat || (!name_lc.is_empty() && name_lc.contains(pat.as_str())));
+    if matched {
+        tracing::info!(
+            hash = %shader.hash,
+            name = shader.debug_name.as_deref().unwrap_or("?"),
+            "RT hybrid: skipping compute pipeline"
+        );
+    }
+    matched
+}
+
+#[cfg(windows)]
+pub(crate) fn is_rt_skipped(this: This) -> bool {
+    !this.is_null() && pipeline(this).rt_skip
+}
+
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
@@ -755,6 +888,8 @@ fn hand_out(
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
+    let rt_skip = should_rt_skip(&shaders, builder);
+    #[cfg(windows)]
     make::early(
         &host,
         !builder && shaders.len() == 1 && shaders[0].stage == "compute",
@@ -773,6 +908,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        rt_skip,
         #[cfg(windows)]
         native: None,
         shaders,
@@ -840,6 +977,7 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         builder: false,
+        rt_skip: false,
         native: None,
         shaders: Vec::new(),
         bound: std::sync::atomic::AtomicBool::new(false),
