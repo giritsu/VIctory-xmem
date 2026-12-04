@@ -386,8 +386,13 @@ static TWINS: Mutex<Option<HashMap<usize, Arc<Twin>>>> = Mutex::new(None);
 type TextureCopy = Arc<crate::resource::HostTexture>;
 type CopyOrigin = (usize, [u32; 14], Weak<crate::resource::HostTexture>);
 static COPY_ORIGINS: Mutex<Option<HashMap<u64, CopyOrigin>>> = Mutex::new(None);
+static COPY_ORIGINS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 fn copy_origin(address: u64, desc: &[u32; 14]) -> Option<(TextureCopy, u32)> {
+    if COPY_ORIGINS_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return None;
+    }
     let map = COPY_ORIGINS.lock().unwrap_or_else(|e| e.into_inner());
     let (_, source_desc, source) = map.as_ref()?.get(&address)?;
     Some((
@@ -396,8 +401,144 @@ fn copy_origin(address: u64, desc: &[u32; 14]) -> Option<(TextureCopy, u32)> {
     ))
 }
 
+pub(crate) fn copy_origin_at(address: u64) -> bool {
+    if !crate::resource::placed_copied()
+        || COPY_ORIGINS_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0
+    {
+        return false;
+    }
+    COPY_ORIGINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|map| map.contains_key(&address))
+}
+
 pub(crate) fn has_copy_origin(address: u64, desc: &[u32; 14]) -> bool {
     crate::resource::placed_copied() && copy_origin(address, desc).is_some()
+}
+
+/// Whether `resource` is a placed view over a GPU-copied texture in
+/// [`COPY_ORIGINS`]: such views must go through `upload_from` (`LateView`),
+/// never the async title-RAM `ahead` queue.
+pub(crate) fn resource_has_copy_origin(resource: This) -> bool {
+    if !crate::resource::placed_copied()
+        || !keep_gpu_written()
+        || COPY_ORIGINS_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0
+    {
+        return false;
+    }
+    let Some((at, desc)) = crate::resource::texture_memory(resource) else {
+        return false;
+    };
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe {
+        std::ptr::from_ref(&desc)
+            .cast::<[u32; 14]>()
+            .read_unaligned()
+    };
+    copy_origin(at as u64, &words).is_some()
+}
+
+fn late_copy_needed(
+    from: &GpuWritten,
+    from_base: u32,
+    from_serial: u64,
+    to: &GpuWritten,
+    to_base: u32,
+    levels: u32,
+) -> bool {
+    let written = from.submitted_of(0, 64);
+    if written == 0 {
+        return false;
+    }
+    let from_gen = from.submitted_gen();
+    let stale = to.is_stale_for(from_serial, from_gen);
+    let already = to.submitted_of(0, 64);
+    let first = from_base.max(to_base);
+    let last = (from_base + from.levels)
+        .min(to_base + to.levels)
+        .min(levels);
+    let layers = from.layers.min(to.layers);
+    for layer in 0..layers {
+        for level in first..last {
+            let from_sub = layer * from.levels + level - from_base;
+            let to_sub = layer * to.levels + level - to_base;
+            let fbit = 1u64.checked_shl(from_sub).unwrap_or(0);
+            let tbit = 1u64.checked_shl(to_sub).unwrap_or(0);
+            if written & fbit != 0 && (stale || already & tbit == 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `resource` (host copy `copy`) has GPU-written levels available in
+/// [`COPY_ORIGINS`] that `LateView` has not copied into `copy` yet (or that
+/// were re-baked since `copy` last synced).
+pub(crate) fn needs_late_copy(resource: This, copy: &crate::resource::HostTexture) -> bool {
+    if !crate::resource::placed_copied()
+        || !keep_gpu_written()
+        || COPY_ORIGINS_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0
+    {
+        return false;
+    }
+    let Some((at, desc)) = crate::resource::texture_memory(resource) else {
+        return false;
+    };
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe {
+        std::ptr::from_ref(&desc)
+            .cast::<[u32; 14]>()
+            .read_unaligned()
+    };
+    let Some((from, levels)) = copy_origin(at as u64, &words) else {
+        return false;
+    };
+    if from.serial == copy.serial {
+        return false;
+    }
+    late_copy_needed(
+        &from.gpu_written,
+        from.base,
+        from.serial,
+        &copy.gpu_written,
+        copy.base,
+        levels,
+    )
+}
+
+/// As [`needs_late_copy`], given a descriptor heap `view` (used by recheck
+/// paths before resolving the placed texture resource).
+pub(crate) fn view_needs_late_copy(view: &crate::descriptor::View) -> bool {
+    let crate::descriptor::View::Placed(false, desc_words, desc) = view else {
+        return false;
+    };
+    if desc_words[0] == 1 {
+        return false;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let Some((from, levels)) = copy_origin(address, desc_words) else {
+        return false;
+    };
+    let Some(placed) = crate::resource::texture_at_made(address, desc_words) else {
+        return from.gpu_written.submitted_of(0, 64) != 0;
+    };
+    let Some(copy) = crate::resource::made_copy(placed.this()) else {
+        return from.gpu_written.submitted_of(0, 64) != 0;
+    };
+    if from.serial == copy.serial {
+        return false;
+    }
+    late_copy_needed(
+        &from.gpu_written,
+        from.base,
+        from.serial,
+        &copy.gpu_written,
+        copy.base,
+        levels,
+    )
 }
 
 /// A sampled placed view. The original host copy is looked up again at
@@ -434,12 +575,14 @@ impl LateView {
         self.to.serial
     }
 
-    fn copy(&self, mask: impl Fn(&TextureCopy) -> u64) -> Option<LateCopy> {
+    fn copy(&self, mask: impl Fn(&TextureCopy) -> u64, check_stale: bool) -> Option<LateCopy> {
         let (from, levels) = copy_origin(self.address, &self.desc)?;
         let written = mask(&from);
         if written == 0 || from.serial == self.to.serial {
             return None;
         }
+        let from_gen = from.gpu_written.submitted_gen();
+        let stale = check_stale && self.to.gpu_written.is_stale_for(from.serial, from_gen);
         let already = mask(&self.to);
         let twin = twin_buffer(self.view.this() as usize, &from, &self.to, levels)?;
         let parts: Vec<_> = twin
@@ -448,23 +591,25 @@ impl LateView {
             .enumerate()
             .filter_map(|(i, part)| {
                 let bit = |sub| 1u64.checked_shl(sub).unwrap_or(0);
-                (written & bit(part.0) != 0 && already & bit(part.2) == 0).then_some(i)
+                (written & bit(part.0) != 0 && (stale || already & bit(part.2) == 0))
+                    .then_some(i)
             })
             .collect();
         (!parts.is_empty()).then(|| LateCopy {
             from,
             to: self.to.clone(),
+            from_gen,
             twin,
             parts,
         })
     }
 
     pub(crate) fn submitted_copy(&self) -> Option<LateCopy> {
-        self.copy(|copy| copy.gpu_written.submitted_of(0, 64))
+        self.copy(|copy| copy.gpu_written.submitted_of(0, 64), true)
     }
 
     fn record_same_list(&self, list: &HostList) {
-        let Some(copy) = self.copy(|copy| list.recorded_texture_writes(copy)) else {
+        let Some(copy) = self.copy(|copy| list.recorded_texture_writes(copy), false) else {
             return;
         };
         list.settle(&copy.from, 0x800);
@@ -473,6 +618,7 @@ impl LateView {
         for &i in &copy.parts {
             list.note_gpu_written(self.view.this(), Some(copy.twin.parts[i].2));
         }
+        list.note_twin_synced(&copy.to, &copy.from);
         list.keep(&copy.twin.buffer);
         host_written_view(self.view.this());
     }
@@ -483,6 +629,21 @@ impl LateView {
             copy.to
                 .gpu_written
                 .submit(copy.to.gpu_written.record(Some(sub)));
+        }
+        copy.to
+            .gpu_written
+            .note_synced(copy.from.serial, copy.from_gen);
+        static SYNCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SYNCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                synced = n,
+                from = copy.from.serial,
+                to = copy.to.serial,
+                parts = copy.parts.len(),
+                gen = copy.from_gen,
+                "late placed view synced from copy origin (VICTORY_PLACED_COPIED)"
+            );
         }
         host_written_view(self.view.this());
         if copy
@@ -498,6 +659,7 @@ impl LateView {
 pub(crate) struct LateCopy {
     pub(crate) from: TextureCopy,
     pub(crate) to: TextureCopy,
+    from_gen: u64,
     twin: Arc<Twin>,
     parts: Vec<usize>,
 }
@@ -556,6 +718,7 @@ pub(crate) fn twin_copy(
     for part in parts {
         list.note_gpu_written(placed, Some(part.2));
     }
+    list.note_twin_synced(&to, &from);
     list.keep(&twin.buffer);
     host_written_view(placed);
     true
@@ -1042,11 +1205,10 @@ pub(crate) fn host_written(resource: This) {
             if crate::resource::placed_copied()
                 && let Some(weak) = weak
             {
-                COPY_ORIGINS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_or_insert_with(HashMap::new)
-                    .insert(at as u64, (resource as usize, words, weak));
+                let mut guard = COPY_ORIGINS.lock().unwrap_or_else(|e| e.into_inner());
+                let map = guard.get_or_insert_with(HashMap::new);
+                map.insert(at as u64, (resource as usize, words, weak));
+                COPY_ORIGINS_COUNT.store(map.len(), std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -1185,10 +1347,16 @@ fn clear_written_state(
     }
 }
 
-/// The runtime unmapped or remapped `[at, at + len)`: any GPU-copied texture
-/// or `VICTORY_PLACED_COPIED` placed view overlapping that range no longer
-/// owns those virtual pages, so drop its `HOST_WRITTEN`/`COPY_ORIGINS`/
+/// The runtime is unmapping `[at, at + len)`: any GPU-copied texture or
+/// `VICTORY_PLACED_COPIED` placed view whose base address lies in `[at, at + len)`
+/// no longer owns those virtual pages, so drop its `HOST_WRITTEN`/`COPY_ORIGINS`/
 /// `gpu_written` state so recycled addresses upload fresh title memory.
+///
+/// Only entries whose base address is inside `[start, end)` are invalidated
+/// (matching `resource::placed_remapped`): Xbox/RAGE 9 mip chains keep small
+/// mips at `base` and dynamically map/unmap upper mip pages at higher offsets
+/// during LOD streaming, so unmapping a higher-offset page must not wipe a
+/// still-live GPU-baked texture starting before `start`.
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 || HOST_WRITTEN_TRACKED.load(Relaxed) == 0 {
@@ -1196,17 +1364,12 @@ pub(crate) fn remapped(at: usize, len: usize) {
     }
     let start = at as u64;
     let end = at.saturating_add(len) as u64;
-    let lo = start.saturating_sub(MAX_HOST_WRITTEN_BYTES.load(Relaxed));
     let mut bases = Vec::new();
     let mut resources = Vec::new();
     let mut weaks = Vec::new();
     {
         let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
-        let hit: Vec<u64> = map
-            .range(lo..end)
-            .filter(|&(&base, d)| base.saturating_add(d.0) > start)
-            .map(|(&base, _)| base)
-            .collect();
+        let hit: Vec<u64> = map.range(start..end).map(|(&base, _)| base).collect();
         for base in hit {
             if let Some(entry) = map.remove(&base) {
                 HOST_WRITTEN_TRACKED.fetch_sub(1, Relaxed);
@@ -1222,42 +1385,25 @@ pub(crate) fn remapped(at: usize, len: usize) {
             for base in &bases {
                 origins.remove(base);
             }
+            COPY_ORIGINS_COUNT.store(origins.len(), Relaxed);
         }
     }
     {
         let mut views = HOST_WRITTEN_VIEWS_AT
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<u64> = views
-            .range(lo..end)
-            .filter(|&(&base, list)| {
-                list.iter()
-                    .any(|&(bytes, _, _)| base.saturating_add(bytes) > start)
-            })
-            .map(|(&base, _)| base)
-            .collect();
+        let keys: Vec<u64> = views.range(start..end).map(|(&base, _)| base).collect();
         for base in keys {
-            let mut empty = false;
-            if let Some(list) = views.get_mut(&base) {
-                let mut i = 0;
-                while i < list.len() {
-                    if base.saturating_add(list[i].0) > start {
-                        let (_, res, weak) = list.swap_remove(i);
-                        HOST_WRITTEN_TRACKED.fetch_sub(1, Relaxed);
-                        resources.push(res);
-                        weaks.push(weak);
-                    } else {
-                        i += 1;
-                    }
+            if let Some(list) = views.remove(&base) {
+                HOST_WRITTEN_TRACKED.fetch_sub(list.len(), Relaxed);
+                for (_, res, weak) in list {
+                    resources.push(res);
+                    weaks.push(weak);
                 }
-                empty = list.is_empty();
-            }
-            if empty {
-                views.remove(&base);
             }
         }
     }
-    clear_written_state(&resources, weaks, "remap");
+    clear_written_state(&resources, weaks, "unmap");
 }
 
 /// DirectStorage or kernel file I/O wrote new title texture bytes into
@@ -1369,6 +1515,7 @@ pub(crate) fn forget(resource: usize) {
             .as_mut()
         {
             map.retain(|_, origin| origin.0 != resource);
+            COPY_ORIGINS_COUNT.store(map.len(), std::sync::atomic::Ordering::Relaxed);
         }
         {
             let mut views = HOST_WRITTEN_VIEWS_AT
@@ -1591,6 +1738,13 @@ pub(crate) struct GpuWritten {
     recorded: std::sync::atomic::AtomicU64,
     /// Those of them whose lists were submitted.
     submitted: std::sync::atomic::AtomicU64,
+    /// Monotonic generation bumped on every non-empty [`GpuWritten::submit`],
+    /// so `LateView` detects re-bakes that overwrite already-written levels.
+    write_gen: std::sync::atomic::AtomicU64,
+    /// Serial and `write_gen` of the copy-origin texture last synced into this
+    /// placed view (0 if never synced).
+    synced_from: std::sync::atomic::AtomicU64,
+    synced_gen: std::sync::atomic::AtomicU64,
     /// The first level from which on `recorded` has every level of every
     /// layer; `levels`: none. (Asked for every use of the texture by a
     /// draw, so worked out when a copy is recorded.)
@@ -1608,6 +1762,9 @@ impl GpuWritten {
         GpuWritten {
             recorded: Default::default(),
             submitted: Default::default(),
+            write_gen: Default::default(),
+            synced_from: Default::default(),
+            synced_gen: Default::default(),
             whole_from: std::sync::atomic::AtomicU32::new(levels),
             levels,
             layers: if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -1662,8 +1819,35 @@ impl GpuWritten {
     /// The list that recorded copies or resolves into `written`
     /// ([`GpuWritten::record`]) is submitted.
     pub(crate) fn submit(&self, written: u64) {
+        if written == 0 {
+            return;
+        }
         self.submitted
-            .fetch_or(written, std::sync::atomic::Ordering::Relaxed);
+            .fetch_or(written, std::sync::atomic::Ordering::Release);
+        self.write_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn submitted_gen(&self) -> u64 {
+        self.write_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// True when this placed view already received earlier GPU writes, but the
+    /// copy-origin texture `from_serial` has newer writes (`from_gen`) or a
+    /// different texture now occupies that address.
+    pub(crate) fn is_stale_for(&self, from_serial: u64, from_gen: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if from_gen == 0 || self.submitted.load(Acquire) == 0 {
+            return false;
+        }
+        let synced_from = self.synced_from.load(Acquire);
+        synced_from != from_serial || self.synced_gen.load(Acquire) < from_gen
+    }
+
+    pub(crate) fn note_synced(&self, from_serial: u64, from_gen: u64) {
+        use std::sync::atomic::Ordering::Release;
+        self.synced_from.store(from_serial, Release);
+        self.synced_gen.store(from_gen, Release);
     }
 
     /// Of the `count` subresources from `first` on, those that copies and
@@ -1679,6 +1863,8 @@ impl GpuWritten {
         use std::sync::atomic::Ordering::Relaxed;
         self.recorded.store(0, Relaxed);
         self.submitted.store(0, Relaxed);
+        self.synced_from.store(0, Relaxed);
+        self.synced_gen.store(0, Relaxed);
         self.whole_from.store(self.levels, Relaxed);
     }
 }
@@ -2533,6 +2719,9 @@ pub(crate) fn compare_source(resource: This, first: u32) -> (bool, Option<Source
     let Some(copy) = crate::resource::made_copy(resource) else {
         return (false, None);
     };
+    if needs_late_copy(resource, &copy) {
+        return (false, None);
+    }
     let Some(crate::resource::Held {
         first: from,
         hash: held,
@@ -3202,6 +3391,56 @@ mod gpu_written_tests {
         assert!(part_sent(3, 1 << 3, 1 << 40));
         assert!(!part_sent(3, 1 << 4, 0));
         assert!(part_sent(64, 0, u64::MAX));
+    }
+
+    /// Re-baking into the same origin texture or replacing it with another
+    /// texture at the same address marks a previously synced placed view stale.
+    #[test]
+    fn generation_detects_rebake_and_replaced_origin() {
+        let from = texture(9, 1);
+        let to = texture(9, 1);
+        let bits = from.record(None);
+        from.submit(bits);
+        let g1 = from.submitted_gen();
+        assert_eq!(g1, 1);
+        // Never synced yet: `already == 0` handles the initial copy.
+        assert!(!to.is_stale_for(100, g1));
+        to.submit(to.record(None));
+        to.note_synced(100, g1);
+        assert!(!to.is_stale_for(100, g1));
+        // A second bake writes to the same origin texture.
+        from.submit(from.record(Some(0)));
+        let g2 = from.submitted_gen();
+        assert_eq!(g2, 2);
+        assert!(to.is_stale_for(100, g2));
+        to.note_synced(100, g2);
+        assert!(!to.is_stale_for(100, g2));
+        // A different texture serial now occupies the address.
+        assert!(to.is_stale_for(200, 1));
+        // Clearing resets stale tracking cleanly.
+        to.clear();
+        assert!(!to.is_stale_for(200, 1));
+    }
+
+    /// `late_copy_needed` respects view mip count (e.g. 9-level BC7 view over
+    /// an 11-level BC3 texture) so synced views do not loop forever, while
+    /// unsynced and re-baked origins trigger `LateView`.
+    #[test]
+    fn late_copy_needed_matches_view_levels_and_rebakes() {
+        let from = texture(11, 1);
+        let to = texture(9, 1);
+        assert!(!super::late_copy_needed(&from, 0, 100, &to, 0, 9));
+        from.submit(from.record(None));
+        assert!(super::late_copy_needed(&from, 0, 100, &to, 0, 9));
+        to.submit(to.record(None));
+        to.note_synced(100, from.submitted_gen());
+        // Origin has levels 9 and 10 written too, but view only has 9 levels.
+        assert!(!super::late_copy_needed(&from, 0, 100, &to, 0, 9));
+        // Re-bake into origin level 0 makes the view stale again.
+        from.submit(from.record(Some(0)));
+        assert!(super::late_copy_needed(&from, 0, 100, &to, 0, 9));
+        to.note_synced(100, from.submitted_gen());
+        assert!(!super::late_copy_needed(&from, 0, 100, &to, 0, 9));
     }
 }
 

@@ -2385,9 +2385,18 @@ struct Deferred {
     /// told to the host copy once more when the list is submitted
     /// (`HostList::note_gpu_written`).
     copied_into: Vec<(std::sync::Arc<crate::resource::HostTexture>, u64)>,
+    twin_synced: Vec<(
+        std::sync::Arc<crate::resource::HostTexture>,
+        std::sync::Arc<crate::resource::HostTexture>,
+    )>,
     grown_copies: Vec<(std::sync::Arc<crate::resource::HostTexture>, u64)>,
     placed_views: std::collections::BTreeMap<u64, crate::texture::LateView>,
     placed_view_copies: Vec<crate::texture::LateCopy>,
+    /// Decoration-bake source slots deferred by `pool::begun_before` during
+    /// recording: `(after_submission, title_handle, record_key)`. Before this
+    /// list executes, submission settles past `after_submission` and writes the
+    /// real descriptor so the one-shot bake never samples a neutral/stale view.
+    bake_mirrors: Vec<(u64, u64, u64)>,
     /// The indirect scratch buffer (`HostList::indirect_args`, by its
     /// interface pointer) that a clamp in this recording left readable as
     /// indirect arguments; 0 if none. It stays readable until the next
@@ -2493,9 +2502,11 @@ impl Deferred {
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.copied_into.clear();
+        self.twin_synced.clear();
         self.grown_copies.clear();
         self.placed_views.clear();
         self.placed_view_copies.clear();
+        self.bake_mirrors.clear();
         self.indirect_readable = 0;
     }
 }
@@ -4547,6 +4558,19 @@ impl Host {
         if late && reads_under_placed(runs) {
             relay_wait(WHY_READ, |_| !reads_under_placed(runs));
         }
+        if late {
+            let bake_after = runs
+                .iter()
+                .filter_map(|r| r.deferred().bake_mirrors.iter().map(|&(a, _, _)| a).max())
+                .max()
+                .unwrap_or(0);
+            if bake_after > FINISHED.load(Ordering::Acquire) {
+                relay_wait(WHY_RUN, |l| {
+                    FINISHED.load(Ordering::Acquire) >= bake_after
+                        || (l.line.is_empty() && !l.settling)
+                });
+            }
+        }
         #[cfg(feature = "diagnostics")]
         ahead.part(split::FLIGHTS);
         // Descriptors the title copied into placed heaps directly, before
@@ -4636,6 +4660,10 @@ impl Host {
                 for (copy, written) in &deferred.copied_into {
                     copy.gpu_written.submit(*written);
                 }
+                for (to, from) in &deferred.twin_synced {
+                    to.gpu_written
+                        .note_synced(from.serial, from.gpu_written.submitted_gen());
+                }
                 for (copy, address) in &deferred.grown_copies {
                     if copy.grown.swap(false, Ordering::Relaxed) {
                         crate::descriptor::host::levels_changed_after(*address);
@@ -4670,6 +4698,18 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        for list in runs {
+            let mirrors: Vec<(u64, u64)> = {
+                let d = list.deferred();
+                if d.bake_mirrors.is_empty() {
+                    continue;
+                }
+                d.bake_mirrors.iter().map(|&(_, h, k)| (h, k)).collect()
+            };
+            for (handle, key) in mirrors {
+                crate::descriptor::resolve_bake_mirror(handle, key);
+            }
+        }
         crate::records::before_send();
         #[cfg(feature = "diagnostics")]
         split.part(split::HEAPS);
@@ -6510,6 +6550,20 @@ impl HostList {
             .placed_views
             .entry(view.key())
             .or_insert(view);
+    }
+
+    pub(crate) fn defer_bake_mirror(&self, after: u64, handle: u64, key: u64) {
+        self.deferred().bake_mirrors.push((after, handle, key));
+    }
+
+    pub(crate) fn note_twin_synced(
+        &self,
+        to: &std::sync::Arc<crate::resource::HostTexture>,
+        from: &std::sync::Arc<crate::resource::HostTexture>,
+    ) {
+        self.deferred()
+            .twin_synced
+            .push((to.clone(), from.clone()));
     }
 
     pub(crate) fn recorded_texture_writes(

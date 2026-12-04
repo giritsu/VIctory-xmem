@@ -3000,7 +3000,11 @@ pub fn title_memory_remapping() -> Remapping {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    crate::texture::remapped(at, len);
+    // Do not call `crate::texture::remapped` here: `xmem/bind.rs` calls
+    // `title_memory_remapped` on `Mode::Open` (binding new physical pages for
+    // streaming upper mips of a texture whose smaller mips were already
+    // GPU-copied). Genuine unmaps and replacements always go through
+    // `title_memory_unmapping` first.
     open(
         &mut title_memory_changed(at, len),
         at,

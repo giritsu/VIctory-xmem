@@ -3372,6 +3372,78 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_inner(index, handle, for_draw, None)
+    }
+
+    /// As [`HostHeap::mirror`] with `for_draw = true` for a one-shot decoration
+    /// bake source on `list`: if `pool::begun_before` holds back the descriptor
+    /// during recording, records it on `list` so submission settles past that
+    /// flight and writes the real descriptor before the bake executes.
+    pub(crate) fn mirror_for_bake(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        handle: u64,
+    ) -> Option<View> {
+        self.mirror_inner(index, handle, true, Some(list))
+    }
+
+    /// Writes a decoration-bake source descriptor that was held back by
+    /// `pool::begun_before` during recording, called from submission after
+    /// earlier flights have landed and before the bake list executes.
+    pub(crate) fn mirror_bake_ready(&self, index: u32, handle: u64, expected_key: u64) {
+        if index >= self.count || self.sampler || expected_key == 0 {
+            return;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if tag != VIEW_TAG || key != expected_key {
+            return;
+        }
+        let held = self.made.lock(index);
+        if self.made.get(index).unwrap_or(0) == key {
+            return;
+        }
+        let Some(view) = view_at(i, generation) else {
+            return;
+        };
+        let stale = self.note_buffer(index, Some(&view), true);
+        let own = (std::ptr::from_ref(self) as usize, index, key);
+        NEW_PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&own);
+        self.quick_is(index, 0);
+        self.made.set(index, key);
+        let kept = make_descriptor(&view, self.at(index), self.twin(index), true);
+        if kept.is_none() {
+            null_for(&view, self.at(index));
+        }
+        self.put(index);
+        self.twin_made(index, kept.is_some() && twinned(&view));
+        self.keep(index, kept.flatten());
+        self.quick_is(index, key);
+        drop(held);
+        self.unmake_stale(index, stale);
+        static RESOLVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                resolved = n,
+                slot = index,
+                "decoration bake source descriptor resolved before send"
+            );
+        }
+    }
+
+    fn mirror_inner(
+        &self,
+        index: u32,
+        handle: u64,
+        for_draw: bool,
+        bake_list: Option<&crate::host::HostList>,
+    ) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -3475,6 +3547,9 @@ impl HostHeap {
                 && is_texture_view(&view)
                 && let Some(after) = begun_before(&view)
             {
+                if let Some(list) = bake_list {
+                    list.defer_bake_mirror(after, handle, key);
+                }
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
                 let own = (std::ptr::from_ref(self) as usize, index, key);

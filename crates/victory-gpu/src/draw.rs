@@ -3420,7 +3420,10 @@ impl State {
             heap.handle(w)
                 .and_then(crate::descriptor::view)
                 .as_ref()
-                .is_some_and(crate::descriptor::host::is_texture_view)
+                .is_some_and(|v| {
+                    !matches!(v, View::Shader(0, _))
+                        && crate::descriptor::host::is_texture_view(v)
+                })
         });
         if overflow {
             issues |= BAKE_SOURCE_OVERFLOW;
@@ -3498,7 +3501,7 @@ impl State {
                     n[2] += 1;
                 } else {
                     n[5] += 1;
-                    if host.mirror(index, handle, true).is_none() {
+                    if host.mirror_for_bake(list, index, handle).is_none() {
                         n[8] += 1;
                     }
                 }
@@ -3521,7 +3524,7 @@ impl State {
             } else {
                 7
             }] += 1;
-            let Some(view) = host.mirror(index, handle, true) else {
+            let Some(view) = host.mirror_for_bake(list, index, handle) else {
                 n[8] += 1;
                 continue;
             };
@@ -3565,16 +3568,21 @@ impl State {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-        // Once the world is running (frame >= 1200), `bring_bake_sources` below
-        // synchronously brings every texture slot this bake draw actually
-        // samples up to date in < 1 ms. Running the legacy full-world
-        // `heap_textures` pass (65,536 slots + 12-frame lookahead, with async
-        // `texture::ahead` disabled) on every gameplay pedestrian/vehicle bake
-        // dumped 60-128 MB of unrelated city textures in 200-560 ms freezes.
-        let bake = is_bake && left > 0 && frame < 1200;
+        // Once the world is running (frame >= 1200), `bring_bake_sources`
+        // prepares every recognized bake source in < 1 ms and skips the
+        // full-world `heap_textures` pass (which otherwise dumped 60-128 MB
+        // in 200-560 ms freezes). If discovery hits an unrecognized layout,
+        // truncated read, or candidate overflow, fall back to a bounded
+        // broad pass so the one-shot bake still gets its textures.
+        let fast_gameplay = frame >= 1200;
+        let bake = is_bake && left > 0;
         let budget = if bake {
-            // What a bake may read must be there now: up to 2 GiB.
-            Some((left, 2 << 30))
+            if fast_gameplay {
+                Some((left.min(25), 128 << 20))
+            } else {
+                // What a bake may read must be there now: up to 2 GiB.
+                Some((left, 2 << 30))
+            }
         } else {
             None
         };
@@ -3594,7 +3602,7 @@ impl State {
         // Discover without touching host resources. Incomplete discovery
         // keeps the broad pass first. A failed early preparation also
         // keeps the broad pass, but its source work isn't repeated.
-        let discovery = (budget.is_some() && is_bake && bake_sources_only())
+        let discovery = (budget.is_some() && is_bake && (fast_gameplay || bake_sources_only()))
             .then(|| self.bake_sources(p, heap));
         let sources = if let Some(found) = &discovery && found.issues == 0 && !found.slots.is_empty() {
             crate::texture::BAKING.set(true);
@@ -3602,7 +3610,13 @@ impl State {
         } else {
             None
         };
-        let skip = discovery.as_ref().is_some_and(|found| skip_bake_pass(found.issues, sources));
+        let skip = discovery.as_ref().is_some_and(|found| {
+            if fast_gameplay && !bake_sources_only() {
+                found.issues == 0 && !found.slots.is_empty()
+            } else {
+                skip_bake_pass(found.issues, sources)
+            }
+        });
         if let Some(found) = &discovery {
             note_bake_fast_path(frame, found.issues, skip, found.slots.len(), began.elapsed().as_micros() as u64);
         }
@@ -4012,6 +4026,18 @@ impl State {
                     }
                     (now == print && filled, blank)
                 };
+                let same = if same
+                    && crate::texture::copy_origin_at(at)
+                    && heap
+                        .handle(index)
+                        .and_then(crate::descriptor::view)
+                        .as_ref()
+                        .is_some_and(crate::texture::view_needs_late_copy)
+                {
+                    false
+                } else {
+                    same
+                };
                 if same {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     // Looked at again next frame only where the write watch
@@ -4096,12 +4122,13 @@ impl State {
                 heap.handle(index).and_then(crate::descriptor::view)
             {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let has_origin = crate::texture::has_copy_origin(address, &resource);
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
                 let mapped = phase(&mut measure, 2, || {
                     crate::texture::mapped_bytes(address as *const u8, len as usize)
                 });
-                if mapped == 0 {
+                if mapped == 0 && !has_origin {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
@@ -4110,7 +4137,7 @@ impl State {
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);
-                if mapped < len {
+                if mapped < len && !has_origin {
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);

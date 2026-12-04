@@ -1052,6 +1052,28 @@ pub(crate) fn make_waiting() {
     }
 }
 
+/// Resolves a decoration-bake source slot that was held back by
+/// `pool::begun_before` during recording, once earlier flights have landed and
+/// before the bake command list is submitted to the GPU.
+#[cfg(windows)]
+pub(crate) fn resolve_bake_mirror(handle: u64, key: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))
+    else {
+        return;
+    };
+    // SAFETY: a registered heap, live while the lock is held.
+    let heap = unsafe { &*(at as *const Heap) };
+    let Some(index) = heap.index(handle) else {
+        return;
+    };
+    if let Some(Some(host)) = heap.host.get() {
+        host.mirror_bake_ready(index, handle, key);
+    }
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
