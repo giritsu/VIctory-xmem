@@ -36,8 +36,11 @@ pub(crate) const LISTED: u8 = 3;
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
 const MOST: u64 = 192 << 20;
-/// Bytes and textures of one submission at most.
+/// Bytes and textures of one normal submission at most.
 const BATCH: (u64, usize) = (8 << 20, 32);
+/// Micro-batch cap for urgent overflow GPU Virtual Texture tiles: keeps
+/// parallel 4-worker copy-queue latency to ~2–6 ms instead of 25–180 ms.
+const URGENT_BATCH: (u64, usize) = (2 << 20, 8);
 
 /// An upload on its way.
 pub(crate) struct Job {
@@ -72,14 +75,49 @@ pub(crate) enum Taken {
     Known(Arc<Job>),
 }
 
-static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
+struct Queues {
+    urgent: VecDeque<Arc<Job>>,
+    normal: VecDeque<Arc<Job>>,
+}
+
+impl Queues {
+    const fn new() -> Self {
+        Queues {
+            urgent: VecDeque::new(),
+            normal: VecDeque::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.urgent.is_empty() && self.normal.is_empty()
+    }
+
+    fn pop_batch(&mut self, out: &mut Vec<Arc<Job>>) {
+        let (src, (max_bytes, max_jobs)) = if !self.urgent.is_empty() {
+            (&mut self.urgent, URGENT_BATCH)
+        } else {
+            (&mut self.normal, BATCH)
+        };
+        let mut bytes = 0u64;
+        while bytes < max_bytes
+            && out.len() < max_jobs
+            && let Some(job) = src.pop_front()
+        {
+            bytes += job.staging.read as u64;
+            out.push(job);
+        }
+    }
+}
+
+static QUEUE: (Mutex<Queues>, Condvar) = (Mutex::new(Queues::new()), Condvar::new());
 /// Those on their way, by host copy ([`HostTexture::serial`]).
 static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Since the start: uploads, bytes, microseconds from the asking until the
-/// copy had run, the longest; askings turned down; waits of lists.
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// copy had run, the longest; askings turned down; waits of lists; urgent
+/// overflow GPU VT jobs sent.
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Whether BC1-BC7 world-texture re-uploads (`written_under`, `DONE -> PENDING`)
 /// may also run asynchronously on the copy queue (`VICTORY_AHEAD_REUPLOAD`, default on).
@@ -98,11 +136,18 @@ fn is_bc_format(format: u32) -> bool {
     matches!(format, 70..=84 | 94..=99)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    First,
+    Reupload,
+    GpuVt,
+}
+
 /// Takes the first upload (or sharper-mip `shows_other` upload) of `resource`'s
 /// levels from `first` on, `there` of whose bytes are mapped (`u64::MAX`: not
 /// known). `None`: the list's.
 pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
-    claim(resource, first, there, false)
+    claim(resource, first, there, Mode::First)
 }
 
 /// Takes an async re-upload (`written_under`) of an already-uploaded BC1-BC7
@@ -111,10 +156,18 @@ pub(crate) fn take_reupload(resource: This, first: u32, there: u64) -> Option<Ta
     if !reupload_enabled() {
         return None;
     }
-    claim(resource, first, there, true)
+    claim(resource, first, there, Mode::Reupload)
 }
 
-fn claim(resource: This, first: u32, there: u64, reupload: bool) -> Option<Taken> {
+/// Takes an overflow GPU-written BC1-BC7 Virtual Texture tile (`DONE | LISTED -> PENDING`)
+/// once its GPU shader write has landed (`!placed_write_in_flight`), so massive
+/// 200–450 tile/frame driving waves drain in parallel across the 4 copy-queue
+/// workers instead of being dropped or starving the world streaming queue.
+pub(crate) fn take_gpu_vt(resource: This, first: u32, there: u64) -> Option<Taken> {
+    claim(resource, first, there, Mode::GpuVt)
+}
+
+fn claim(resource: This, first: u32, there: u64, mode: Mode) -> Option<Taken> {
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
@@ -140,41 +193,66 @@ fn claim(resource: This, first: u32, there: u64, reupload: bool) -> Option<Taken
     {
         return turned_down();
     }
-    if reupload {
-        // SAFETY: live D3D12 resource.
-        let fmt = unsafe { copy.texture.GetDesc().Format.0 as u32 };
-        if !is_bc_format(fmt) || crate::pool::begun_before(&copy.texture).is_some() {
-            return turned_down();
+    let (restore, reupload) = match mode {
+        Mode::Reupload => {
+            // SAFETY: live D3D12 resource.
+            let fmt = unsafe { copy.texture.GetDesc().Format.0 as u32 };
+            if !is_bc_format(fmt) || crate::pool::begun_before(&copy.texture).is_some() {
+                return turned_down();
+            }
+            if copy
+                .ahead
+                .compare_exchange(DONE, PENDING, AcqRel, Relaxed)
+                .is_err()
+            {
+                return turned_down();
+            }
+            (DONE, true)
         }
-        if copy
-            .ahead
-            .compare_exchange(DONE, PENDING, AcqRel, Relaxed)
-            .is_err()
-        {
-            return turned_down();
+        Mode::GpuVt => {
+            // SAFETY: live D3D12 resource.
+            let fmt = unsafe { copy.texture.GetDesc().Format.0 as u32 };
+            if !is_bc_format(fmt) || crate::pool::begun_before(&copy.texture).is_some() {
+                return turned_down();
+            }
+            let prev = loop {
+                let cur = copy.ahead.load(Acquire);
+                if cur != NONE && cur != DONE && cur != LISTED {
+                    return turned_down();
+                }
+                if copy
+                    .ahead
+                    .compare_exchange_weak(cur, PENDING, AcqRel, Relaxed)
+                    .is_ok()
+                {
+                    break cur;
+                }
+            };
+            (prev, true)
         }
-    } else {
-        if copy
-            .holds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-            || !crate::pool::fresh(&copy.texture)
-        {
-            return turned_down();
+        Mode::First => {
+            if copy
+                .holds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+                || !crate::pool::fresh(&copy.texture)
+            {
+                return turned_down();
+            }
+            if copy
+                .ahead
+                .compare_exchange(NONE, PENDING, AcqRel, Relaxed)
+                .is_err()
+            {
+                return turned_down();
+            }
+            (NONE, false)
         }
-        if copy
-            .ahead
-            .compare_exchange(NONE, PENDING, AcqRel, Relaxed)
-            .is_err()
-        {
-            return turned_down();
-        }
-    }
+    };
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
-    let restore = if reupload { DONE } else { NONE };
     let Some(staging) = staging else {
         // Staging was temporarily refused/deferred by residency: keep eligible
         // for a later frame instead of banning to `LISTED`.
@@ -185,8 +263,11 @@ fn claim(resource: This, first: u32, there: u64, reupload: bool) -> Option<Taken
         && !staging.uploaded.load(Relaxed)
         && staging.once.load(Relaxed))
     {
-        let fallback = if reupload { DONE } else { LISTED };
+        let fallback = if reupload { restore } else { LISTED };
         let _ = copy.ahead.compare_exchange(PENDING, fallback, AcqRel, Relaxed);
+        if mode == Mode::GpuVt {
+            super::unstage(resource);
+        }
         return turned_down();
     }
     // Never read title memory from the background copy queue while an in-flight
@@ -226,6 +307,20 @@ pub(crate) fn send(job: &Arc<Job>) {
         .0
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .normal
+        .push_back(job.clone());
+    QUEUE.1.notify_one();
+}
+
+/// Sends an urgent overflow GPU VT job to the front fast-lane so workers drain
+/// it in small micro-batches ahead of regular world streaming.
+pub(crate) fn send_urgent(job: &Arc<Job>) {
+    STATS[6].fetch_add(1, Relaxed);
+    QUEUE
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .urgent
         .push_back(job.clone());
     QUEUE.1.notify_one();
 }
@@ -321,14 +416,7 @@ impl Worker {
                 while queue.is_empty() {
                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
-                let mut bytes = 0;
-                while bytes < BATCH.0
-                    && jobs.len() < BATCH.1
-                    && let Some(job) = queue.pop_front()
-                {
-                    bytes += job.staging.read as u64;
-                    jobs.push(job);
-                }
+                queue.pop_batch(&mut jobs);
             }
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
@@ -450,12 +538,13 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
             tracing::info!(
-                "textures uploaded ahead of the lists, since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                "textures uploaded ahead of the lists, since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists, {} urgent",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
-                STATS[5].load(Relaxed)
+                STATS[5].load(Relaxed),
+                STATS[6].load(Relaxed)
             );
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -525,12 +614,12 @@ mod tests {
             return;
         }
         assert!(!there(texture));
-        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX, false) else {
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX, Mode::First) else {
             panic!("not taken")
         };
         let (told, heard) = std::sync::mpsc::channel();
         let also = told.clone();
-        let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX, false) else {
+        let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX, Mode::First) else {
             panic!("not known")
         };
         assert!(Arc::ptr_eq(&job, &same));
@@ -542,7 +631,7 @@ mod tests {
             (heard.recv_timeout(wait), heard.recv_timeout(wait)),
             (Ok(1), Ok(2))
         );
-        assert!(there(texture) && claim(texture, 0, u64::MAX, false).is_none());
+        assert!(there(texture) && claim(texture, 0, u64::MAX, Mode::First).is_none());
         // Level 0 as the card has it, and as the layout says.
         let layout = crate::resource::texture_memory(texture)
             .and_then(|(_, d)| {

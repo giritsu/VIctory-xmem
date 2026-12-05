@@ -403,9 +403,10 @@ pub(super) fn touched(at: usize) {
 /// Pools the title maps write-combined too: the title does not read them,
 /// we do.
 /// Quiet period (in 200 ms ticks) applied when texture refreshes read non-WC
-/// RAM pages, spanning `AUDIT_FRAMES` so texture pages stay off VRAM and avoid
-/// costly `card pull` / PCIe readback stalls while non-texture buffers still move.
-const HOST_READ_QUIET: u8 = 100;
+/// RAM pages, spanning `AUDIT_FRAMES` (1500 frames / ~50 s) so texture pages
+/// stay off VRAM and avoid costly `card pull` / PCIe readback stalls while
+/// non-texture buffers still move.
+const HOST_READ_QUIET: u8 = 250;
 
 pub(crate) fn keep_in_ram(at: usize, len: usize) {
     if len == 0 || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {

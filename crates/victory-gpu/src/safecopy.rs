@@ -11,8 +11,8 @@
 //! block we guard ourselves and lets the copy go on, and otherwise sends it
 //! to its failing exit.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Barrier, OnceLock};
 
 std::arch::global_asm!(
     ".globl victory_safe_copy",
@@ -219,9 +219,31 @@ pub(crate) unsafe fn read_wc(dst: *mut u8, src: *const u8, len: usize) -> bool {
 /// 24-28: the streaming loads of several threads stall each other.
 static STREAMING: AtomicBool = AtomicBool::new(true);
 
+/// Whether [`read_wc`] currently uses streaming loads (`movntdqa`).
+pub(crate) fn streaming_reads() -> bool {
+    STREAMING.load(Ordering::Relaxed)
+}
+
+fn parse_wc_read_override(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "streaming" | "movntdqa" | "on" | "true" => Some(true),
+        "0" | "plain" | "rep_movsb" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Optional override for [`read_wc`]: `VICTORY_WC_READ=streaming` (or `movntdqa`/`1`)
+/// forces streaming loads; `=plain` (or `rep_movsb`/`0`) forces `rep movsb`.
+fn wc_read_override() -> Option<bool> {
+    let value = std::env::var("VICTORY_WC_READ").ok()?;
+    parse_wc_read_override(&value)
+}
+
 /// Times both ways of reading `len` bytes of the card's memory mapped at
-/// `window` (four threads at once, each a quarter, best of three rounds) and
-/// keeps the faster for [`read_wc`], streaming loads only if clearly so.
+/// `window` (four persistent worker threads synchronized by barriers so OS/Wine
+/// thread creation jitter is never timed, with one warmup round followed by
+/// best of five rounds) and keeps the faster for [`read_wc`], streaming loads
+/// only if clearly so (unless overridden by `VICTORY_WC_READ`).
 /// Returns the MB/s of each: `rep movsb`, streaming loads.
 ///
 /// The rounds take turns, each way first in every other one: timed one after
@@ -233,45 +255,83 @@ static STREAMING: AtomicBool = AtomicBool::new(true);
 /// `window` must be `len` readable bytes that no one writes meanwhile.
 pub(crate) unsafe fn calibrate(window: *const u8, len: usize) -> (f64, f64) {
     const THREADS: usize = 4;
-    const ROUNDS: usize = 3;
+    const ROUNDS: usize = 5;
+    const MODE_PLAIN: u8 = 0;
+    const MODE_STREAMING: u8 = 1;
+    const MODE_STOP: u8 = 2;
     let part = (len / THREADS) & !63;
     if part == 0 {
+        if let Some(forced) = wc_read_override() {
+            STREAMING.store(forced, Ordering::Relaxed);
+        }
         return (0.0, 0.0);
     }
     let from = window as usize;
     // The threads' buffers, written once ahead: no first touch is timed.
     let mut buffers: Vec<Vec<u8>> = (0..THREADS).map(|_| vec![1u8; part]).collect();
-    let mut time = |streaming: bool| {
-        let started = crate::clock::Instant::now();
-        std::thread::scope(|s| {
-            for (k, to) in buffers.iter_mut().enumerate() {
-                s.spawn(move || {
-                    let src = (from + k * part) as *const u8;
-                    // SAFETY: the caller's readable window; `to` is ours.
-                    unsafe {
-                        if streaming {
-                            victory_wc_lines(to.as_mut_ptr(), src, part / 64);
-                        } else {
-                            victory_safe_copy(to.as_mut_ptr(), src, part);
+    let mode = AtomicU8::new(MODE_PLAIN);
+    let start = Barrier::new(THREADS + 1);
+    let done = Barrier::new(THREADS + 1);
+    let mut best = [f64::MAX; 2];
+
+    std::thread::scope(|s| {
+        for (k, to) in buffers.iter_mut().enumerate() {
+            let mode = &mode;
+            let start = &start;
+            let done = &done;
+            s.spawn(move || {
+                let src = (from + k * part) as *const u8;
+                loop {
+                    start.wait();
+                    match mode.load(Ordering::Acquire) {
+                        MODE_STOP => break,
+                        MODE_STREAMING => {
+                            // SAFETY: the caller's readable window; `to` is ours.
+                            unsafe { victory_wc_lines(to.as_mut_ptr(), src, part / 64) };
+                        }
+                        _ => {
+                            // SAFETY: the caller's readable window; `to` is ours.
+                            unsafe { victory_safe_copy(to.as_mut_ptr(), src, part) };
                         }
                     }
-                });
-            }
-        });
-        started.elapsed().as_secs_f64()
-    };
-    let mut best = [f64::MAX; 2];
-    for round in 0..ROUNDS {
-        for streaming in [round % 2 == 1, round % 2 == 0] {
-            let took = time(streaming);
-            best[usize::from(streaming)] = best[usize::from(streaming)].min(took);
+                    done.wait();
+                }
+            });
         }
-    }
-    let [plain, streaming] = best.map(|took| (part * THREADS) as f64 / took / 1e6);
+
+        let run_once = |streaming: bool| -> f64 {
+            mode.store(
+                if streaming { MODE_STREAMING } else { MODE_PLAIN },
+                Ordering::Release,
+            );
+            start.wait();
+            let started = crate::clock::Instant::now();
+            done.wait();
+            started.elapsed().as_secs_f64()
+        };
+
+        // Warmup both paths once to flush prior WC writes, wake PCIe link/clocks,
+        // and settle Wine worker scheduling before timing.
+        let _ = run_once(false);
+        let _ = run_once(true);
+
+        for round in 0..ROUNDS {
+            for streaming in [round % 2 == 1, round % 2 == 0] {
+                let took = run_once(streaming);
+                best[usize::from(streaming)] = best[usize::from(streaming)].min(took);
+            }
+        }
+
+        mode.store(MODE_STOP, Ordering::Release);
+        start.wait();
+    });
+
+    let [plain, streaming] = best.map(|took| (part * THREADS) as f64 / took.max(1e-9) / 1e6);
     // A tie goes to `rep movsb`: streaming loads were the ones that stalled
     // each other with more threads than are timed here (87 and 89 MB/s at the
     // title's start in run play-1201-1814).
-    STREAMING.store(streaming > plain * 1.15, Ordering::Relaxed);
+    let picked = wc_read_override().unwrap_or(streaming > plain * 1.15);
+    STREAMING.store(picked, Ordering::Relaxed);
     (plain, streaming)
 }
 
@@ -565,6 +625,19 @@ mod tests {
             );
         }
         pages
+    }
+
+    #[test]
+    fn wc_read_override_parses_modes() {
+        for v in ["streaming", "MOVNTDQA", " 1 ", "true", "on"] {
+            assert_eq!(parse_wc_read_override(v), Some(true), "{v}");
+        }
+        for v in ["plain", "rep_movsb", "0", "false", "OFF"] {
+            assert_eq!(parse_wc_read_override(v), Some(false), "{v}");
+        }
+        for v in ["", "auto", "unknown"] {
+            assert_eq!(parse_wc_read_override(v), None, "{v}");
+        }
     }
 
     /// A copy into a guard page fails, and the page stays a guard page.

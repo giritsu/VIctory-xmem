@@ -789,12 +789,16 @@ fn calibrate_reads(um: &Um) {
         crate::safecopy::calibrate(window as *const u8, BYTES)
     };
     unsafe { (um.free)(um.device, memory, std::ptr::null()) };
-    crate::pull::CARD_READ_MB_S.store(plain.max(streaming) as u64, Ordering::Relaxed);
+    let chosen = crate::safecopy::streaming_reads();
+    crate::pull::CARD_READ_MB_S.store(
+        if chosen { streaming } else { plain } as u64,
+        Ordering::Relaxed,
+    );
     tracing::info!(
         rep_movsb_mb_s = format_args!("{plain:.0}"),
         streaming_mb_s = format_args!("{streaming:.0}"),
         "unified memory: the CPU reads the card's memory by {}",
-        if streaming > plain {
+        if chosen {
             "streaming loads"
         } else {
             "rep movsb"

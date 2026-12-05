@@ -220,12 +220,12 @@ unsafe impl Send for Idle {}
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
-/// The most host lists kept idle (128 were too few: flights land several at a
-/// time, so lists were thrown away and others made in the same frame, with
-/// their preludes and buffers, 12 % of the submitting thread in the opening,
-/// profile cpu-1), and the most upload memory they may keep between them.
+/// The most host lists kept idle (1024 still overflowed during bursts of
+/// 3,000–3,600 active lists with `LANDED_LAG = 32`, dropping and recreating
+/// 44,000+ command allocators with kernel VM unmaps / GPU TLB flushes), and
+/// the most upload memory they may keep between them.
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (1024, 384 << 20);
+const IDLE_MOST: (usize, u64) = (4096, 512 << 20);
 
 #[cfg(windows)]
 pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 =
@@ -631,15 +631,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host()
-            .filter(|_| !thin)
-            .and_then(|h| match h.new_list() {
-                Ok(list) => Some(list),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no host command list");
-                    None
-                }
-            }),
+        host: (!thin).then(fresh_list).flatten(),
         #[cfg(windows)]
         borrow_recording: false,
         #[cfg(windows)]
@@ -696,6 +688,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
+    #[cfg(not(windows))]
     VALUE_WAITS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -825,33 +818,63 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut stack = [UAV_BARRIER; 16];
+        let mut overflow = Vec::new();
+        let mut len = 0usize;
+        let mut push = |b: Barrier| {
+            if overflow.is_empty() && len < stack.len() {
+                stack[len] = b;
+                len += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.extend_from_slice(&stack[..len]);
+                }
+                overflow.push(b);
+            }
+        };
+        let mut buf_uav = false;
+        let mut has_null_uav = false;
+        for b in barriers {
+            if let Some(hb) = host_barrier(list, b) {
+                if hb.kind == 2 && hb.first.is_null() {
+                    has_null_uav = true;
+                }
+                push(hb);
+            }
+            if !buf_uav
+                && b.kind != 1
+                && !b.first.is_null()
+                && crate::resource::buffer_bytes(b.first).is_some()
+            {
+                buf_uav = true;
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for dirty shader/copy writes before it.
         let mut full_uav = false;
         let mut enhanced_sync: Option<(u8, bool)> = None;
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        if buf_uav {
             if list.list.precise().is_some() {
                 with_state(this, |_, state| {
                     enhanced_sync = state.filter_sync();
                 });
             } else {
-                host.push(UAV_BARRIER);
+                push(UAV_BARRIER);
                 full_uav = true;
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        } else if host.iter().any(|b| b.kind == 2 && b.first.is_null()) {
+        } else if has_null_uav {
             full_uav = true;
         }
         if full_uav {
             with_state(this, |_, state| state.synced_all());
         }
+        let host: &[Barrier] = if overflow.is_empty() {
+            &stack[..len]
+        } else {
+            &overflow
+        };
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -1965,16 +1988,21 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+        let mut expanded = [0u64; 8];
+        let handles: &[u64] = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            let n = (count as usize).min(expanded.len());
+            for (i, slot) in expanded[..n].iter_mut().enumerate() {
+                *slot = first + 128 * i as u64;
+            }
+            &expanded[..n]
         } else {
-            items(handles, count).to_vec()
+            items(handles, count)
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2063,9 +2091,72 @@ mod state {
     pub(super) use super::ignored_state as viewports;
 }
 
+#[cfg(windows)]
+thread_local! {
+    static COUNT_BATCH: std::cell::Cell<Option<[u64; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+pub(crate) struct CountBatch(bool);
+
+#[cfg(windows)]
+impl CountBatch {
+    #[inline]
+    pub(crate) fn begin() -> Self {
+        let outer = COUNT_BATCH.get().is_none();
+        if outer {
+            COUNT_BATCH.set(Some([0; 3]));
+        }
+        Self(outer)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CountBatch {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let [draws, dispatches, indirects] = COUNT_BATCH.replace(None).unwrap_or([0; 3]);
+        for (dst, n) in [
+            (&DRAWS, draws),
+            (&TOTALS[0], draws),
+            (&DISPATCHES, dispatches),
+            (&TOTALS[1], dispatches),
+            (&TOTALS[2], indirects),
+        ] {
+            if n != 0 {
+                dst.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[inline]
+fn count_add(draws: u64, dispatches: u64, indirects: u64) {
+    #[cfg(windows)]
+    if let Some(mut c) = COUNT_BATCH.get() {
+        c[0] += draws;
+        c[1] += dispatches;
+        c[2] += indirects;
+        COUNT_BATCH.set(Some(c));
+        return;
+    }
+    if draws != 0 {
+        DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+        TOTALS[0].fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+    }
+    if dispatches != 0 {
+        DISPATCHES.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+        TOTALS[1].fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+    }
+    if indirects != 0 {
+        TOTALS[2].fetch_add(indirects, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TOTALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_add(1, 0, 0);
 }
 
 /// Since the start, never reset (`crate::popwatch` takes the difference
@@ -2108,8 +2199,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    count_draw();
-    TOTALS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_add(1, 0, 1);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2163,8 +2253,7 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TOTALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_add(0, 1, 0);
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {
@@ -2261,6 +2350,7 @@ impl ValueWait {
 }
 
 /// The waits lists recorded since their last reset, by list.
+#[cfg(not(windows))]
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
