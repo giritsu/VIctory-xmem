@@ -1011,7 +1011,7 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
-const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+const RECHECK_FRAMES: [u64; 5] = [8, 24, 80, 240, 600];
 
 /// How often a texture uploaded from memory that read all zeros is looked
 /// at again: after this many frames, then twice and four times that (capped
@@ -3800,10 +3800,12 @@ impl State {
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
         static SYNC_SPENT: AtomicU64 = AtomicU64::new(0);
+        static GPU_VT_SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
             SYNC_SPENT.store(0, Ordering::Relaxed);
+            GPU_VT_SPENT.store(0, Ordering::Relaxed);
         }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
@@ -3922,7 +3924,7 @@ impl State {
             })
         };
         let (per_frame, span) = if on_time >= 2048 {
-            (per_frame * 2, std::time::Duration::from_millis(base_ms.max(80)))
+            (per_frame * 2, std::time::Duration::from_millis(base_ms.max(18)))
         } else {
             (per_frame, std::time::Duration::from_millis(base_ms))
         };
@@ -3944,6 +3946,15 @@ impl State {
             sync_base.saturating_add(sync_base / 2).max(20 << 20)
         } else {
             sync_base
+        };
+        // Dedicated synchronous budget for GPU-written Virtual Texture tiles
+        // (`"gpu"`, e.g. road/terrain CS_CompressBC7/CS_CopyTile2D): prioritized
+        // at the front of `due` and kept on the direct queue so road tiles
+        // never lag 1–6 frames behind indirection updates.
+        let gpu_vt_limit = if on_time >= 2048 {
+            24 << 20
+        } else {
+            16 << 20
         };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -3978,12 +3989,18 @@ impl State {
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         for (index, write) in due {
+            let gpu_vt = !baking && host.texture_slot_gpu_written(index);
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most
+                || (!required && !gpu_vt && SYNC_SPENT.load(Ordering::Relaxed) >= sync_limit)
                 || began.elapsed() > span
                 || (!required && staged_cap > 0 && crate::pool::staged() >= staged_cap)
             {
                 served = false;
                 break;
+            }
+            if !required && gpu_vt && GPU_VT_SPENT.load(Ordering::Relaxed) >= gpu_vt_limit {
+                served = false;
+                continue;
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -4409,16 +4426,25 @@ impl State {
                 }
                 continue;
             }
-            // The first upload of a texture no list has used: on a queue of
-            // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
-                phase(&mut measure, 5, || {
-                    crate::texture::ahead::take(
-                        resource,
-                        first,
-                        there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
-                    )
-                })
+            // The first upload (or sharper-mip `shows_other` upgrade) of a
+            // texture no list has used, or a BC1-BC7 CPU/DirectStorage re-upload
+            // of one whose previous upload also ran on the copy queue.
+            // GPU-written Virtual Texture tiles (`gpu_vt`, e.g. road/terrain)
+            // stay synchronous on the direct queue so indirection table updates
+            // never sample stale or half-written tiles.
+            let ahead = if !baking && !tabled && !gpu_vt {
+                let mapped_arg = there.filter(|_| partly.is_none()).unwrap_or(u64::MAX);
+                if (late || shows_other) && texture.is_some_and(crate::pool::fresh) {
+                    phase(&mut measure, 5, || {
+                        crate::texture::ahead::take(resource, first, mapped_arg)
+                    })
+                } else if !late && !shows_other && partly.is_none() {
+                    phase(&mut measure, 5, || {
+                        crate::texture::ahead::take_reupload(resource, first, mapped_arg)
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -4426,7 +4452,11 @@ impl State {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 if let Some(handle) = heap.handle(index) {
-                    host.texture_slot_show_ahead(job, index, handle);
+                    if shows_other {
+                        host.texture_slot_flip_ahead(job, index, handle);
+                    } else if late {
+                        host.texture_slot_show_ahead(job, index, handle);
+                    }
                 }
                 if changed.is_some() {
                     crate::texture::action_memory::add(4, 1);
@@ -4435,14 +4465,16 @@ impl State {
                     crate::texture::ahead::send(job);
                 }
             }
+            let shows_other = shows_other && ahead.is_none();
             let late = late && ahead.is_none();
             if !required
                 && !tabled
+                && !gpu_vt
                 && ahead.is_none()
                 && SYNC_SPENT.load(Ordering::Relaxed) >= sync_limit
             {
                 served = false;
-                continue;
+                break;
             }
             if let Some(view) = &view
                 && ahead.is_none()
@@ -4553,7 +4585,11 @@ impl State {
             }
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             if ahead.is_none() {
-                SYNC_SPENT.fetch_add(bytes, Ordering::Relaxed);
+                if gpu_vt {
+                    GPU_VT_SPENT.fetch_add(bytes, Ordering::Relaxed);
+                } else {
+                    SYNC_SPENT.fetch_add(bytes, Ordering::Relaxed);
+                }
             }
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {

@@ -2698,6 +2698,8 @@ struct PlacedFlight {
 
 static PLACED_WRITES: Mutex<std::collections::VecDeque<std::sync::Arc<PlacedFlight>>> =
     Mutex::new(std::collections::VecDeque::new());
+static PLACED_WRITES_LEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) static PLACED_WRITTEN: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -2739,11 +2741,26 @@ fn placed_sent(number: u64, runs: &[&HostList]) -> Vec<(usize, usize)> {
         broad,
         pages,
     };
-    PLACED_WRITES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(std::sync::Arc::new(flight));
+    {
+        let mut waiting = PLACED_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.push_back(std::sync::Arc::new(flight));
+        PLACED_WRITES_LEN.store(waiting.len(), Ordering::Release);
+    }
     ranges
+}
+
+/// True when an in-flight GPU submission is currently writing into title memory
+/// overlapping `[at, at + len)` (`PLACED_WRITES`). Background copy-queue
+/// uploads (`texture::ahead`) must not read that memory until the write lands.
+pub(crate) fn placed_write_in_flight(at: usize, len: usize) -> bool {
+    if len == 0 || PLACED_WRITES_LEN.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let end = at.saturating_add(len);
+    let flights = PLACED_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    flights
+        .iter()
+        .any(|f| touches(&f.ranges, at, end) || f.sections.touches(at, end))
 }
 
 fn reads_under_placed(runs: &[&HostList]) -> bool {
@@ -2808,6 +2825,7 @@ fn placed_landed(finished: u64) {
     let mut waiting = PLACED_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let n = waiting.iter().take_while(|f| f.number <= finished).count();
     waiting.drain(..n);
+    PLACED_WRITES_LEN.store(waiting.len(), Ordering::Release);
 }
 
 /// What [`Host::submit`] hands back for a submission it sent and did not

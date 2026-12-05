@@ -276,6 +276,12 @@ pub(crate) fn levels_changed_after(start: u64) {
         .push((after, start));
 }
 
+/// The slots that show `start` are looked at again ([`RESHOWN`]) immediately
+/// because their grown texture's upload already finished on the copy queue.
+pub(crate) fn levels_changed_now(start: u64) {
+    RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(start);
+}
+
 static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// Starts of placed textures whose host copy was let go to move it out of a
@@ -728,12 +734,43 @@ impl Spans {
     }
 }
 
-type ContentWrites = Mutex<std::collections::BTreeMap<u64, u64>>;
+#[derive(Default)]
+struct ContentInbox {
+    other: std::collections::BTreeMap<u64, u64>,
+    gpu: std::collections::BTreeMap<u64, u64>,
+}
+
+type ContentWrites = Mutex<ContentInbox>;
 static INBOXES: Mutex<Vec<std::sync::Weak<ContentWrites>>> = Mutex::new(Vec::new());
 
 pub(crate) fn may_hold_texture(start: usize, end: usize) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     (end as u64) > SPANNED[0].load(Relaxed) && (start as u64) < SPANNED[1].load(Relaxed)
+}
+
+fn push_content_ranges(pending: &mut std::collections::BTreeMap<u64, u64>, ranges: &[(u64, u64)]) {
+    for &(mut start, mut end) in ranges {
+        if let Some((&a, &b)) = pending.range(..=start).next_back()
+            && b >= start
+        {
+            if b >= end {
+                continue;
+            }
+            pending.remove(&a);
+            start = a;
+        }
+        while let Some((&a, &b)) = pending.range(start..=end).next() {
+            pending.remove(&a);
+            end = end.max(b);
+        }
+        pending.insert(start, end);
+        if pending.len() >= 32768 {
+            let low = *pending.first_key_value().unwrap().0;
+            let high = *pending.last_key_value().unwrap().1;
+            pending.clear();
+            pending.insert(low, high);
+        }
+    }
 }
 
 pub(crate) fn texture_writes(mut ranges: Vec<(u64, u64)>, writer: &'static str) {
@@ -752,31 +789,16 @@ pub(crate) fn texture_writes(mut ranges: Vec<(u64, u64)>, writer: &'static str) 
             tracing::info!(writer, start, end, "texture content written");
         }
     }
+    let is_gpu = writer == "gpu";
     let sinks = INBOXES.lock().unwrap_or_else(|e| e.into_inner());
     for inbox in sinks.iter().filter_map(std::sync::Weak::upgrade) {
         let mut pending = inbox.lock().unwrap_or_else(|e| e.into_inner());
-        for &(mut start, mut end) in &ranges {
-            if let Some((&a, &b)) = pending.range(..=start).next_back()
-                && b >= start
-            {
-                if b >= end {
-                    continue;
-                }
-                pending.remove(&a);
-                start = a;
-            }
-            while let Some((&a, &b)) = pending.range(start..=end).next() {
-                pending.remove(&a);
-                end = end.max(b);
-            }
-            pending.insert(start, end);
-            if pending.len() >= 32768 {
-                let low = *pending.first_key_value().unwrap().0;
-                let high = *pending.last_key_value().unwrap().1;
-                pending.clear();
-                pending.insert(low, high);
-            }
-        }
+        let map = if is_gpu {
+            &mut pending.gpu
+        } else {
+            &mut pending.other
+        };
+        push_content_ranges(map, &ranges);
     }
 }
 
@@ -904,6 +926,10 @@ struct Waiting {
     waited: bool,
     /// When a look last found its memory away (or no more of it): 0 none.
     away: u64,
+    /// True when made due by an in-place GPU shader write (`"gpu"`, e.g. RAGE 9
+    /// Virtual Texture road/terrain baking): prioritized and kept synchronous on
+    /// the direct queue so indirection updates never sample stale/corrupt tiles.
+    gpu_written: bool,
 }
 
 impl Waiting {
@@ -1071,6 +1097,7 @@ impl TextureQueue {
                 since,
                 waited,
                 away,
+                gpu_written: false,
             },
         );
     }
@@ -1224,7 +1251,7 @@ impl TextureQueue {
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         self.edit_wait(index, write, |w| {
-            (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            (w.due, w.looks, w.mapped, w.gpu_written) = (due, 0, mapped.max(1), false);
         });
     }
 
@@ -1245,7 +1272,7 @@ impl TextureQueue {
         watch: Option<u64>,
     ) {
         self.edit_wait(index, write, |w| {
-            (w.due, w.looks, w.mapped) = (due, 1, 0);
+            (w.due, w.looks, w.mapped, w.gpu_written) = (due, 1, 0, false);
             w.checked = (at.0, at.1, print, looks, uploaded, watch);
         });
     }
@@ -1264,9 +1291,15 @@ impl TextureQueue {
     /// written now, whatever was known of it (a pass at work on it does
     /// not take it out).
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
+        self.changed_with(index, frame, due, false);
+    }
+
+    fn changed_with(&mut self, index: u32, frame: u64, due: u64, gpu_written: bool) {
         self.writes += 1;
         let write = self.writes;
-        let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
+        let prev = self.slots.get(&index);
+        let due = prev.map_or(due, |w| w.due.min(due));
+        let gpu_written = gpu_written || prev.is_some_and(|w| w.gpu_written);
         let (since, waited, away) = self.kept(index);
         self.insert(
             index,
@@ -1280,6 +1313,7 @@ impl TextureQueue {
                 since,
                 waited,
                 away,
+                gpu_written,
             },
         );
     }
@@ -2130,7 +2164,7 @@ impl HostHeap {
         max: usize,
         wanted: &[(u32, u64)],
     ) -> (Vec<(u32, u64)>, [u64; 7]) {
-        let (due, census, mut priority) = {
+        let (due, census, mut priority, gpu_priority) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             let priority: Vec<_> = wanted
                 .iter()
@@ -2141,9 +2175,41 @@ impl HostHeap {
                 })
                 .collect();
             let (due, census) = textures.scan(frame, max != 0);
-            (due, census, priority)
+            let gpu_priority: Vec<_> = if max == 0 {
+                Vec::new()
+            } else {
+                due[0]
+                    .iter()
+                    .chain(due[1].iter())
+                    .filter(|&&(_, slot, _)| {
+                        textures.slots.get(&slot).is_some_and(|w| w.gpu_written)
+                    })
+                    .map(|&(_, slot, write)| (slot, write))
+                    .collect()
+            };
+            (due, census, priority, gpu_priority)
         };
         let mut order = TextureQueue::in_order(due, max, frame);
+        if !gpu_priority.is_empty() && !order.is_empty() {
+            // Put GPU-written Virtual Texture road/terrain tiles at the very
+            // front of `order` so they upload synchronously before the next draw
+            // and never starve behind world streaming backlog.
+            let mut at = 0usize;
+            for item in gpu_priority {
+                if at >= order.len() {
+                    break;
+                }
+                match order.iter().position(|v| *v == item) {
+                    Some(pos) if pos < at => continue,
+                    Some(pos) => order[at..=pos].rotate_right(1),
+                    None => {
+                        order[at..].rotate_right(1);
+                        order[at] = item;
+                    }
+                }
+                at += 1;
+            }
+        }
         if !priority.is_empty() {
             let mut at = (frame % 4) as usize;
             for item in priority.drain(..) {
@@ -2186,15 +2252,22 @@ impl HostHeap {
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| {
             !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
         };
-        (
-            writes,
-            noted(&REMAPPED)
-                || !self
-                    .content
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty(),
-        )
+        let content_non_empty = {
+            let inbox = self.content.lock().unwrap_or_else(|e| e.into_inner());
+            !inbox.other.is_empty() || !inbox.gpu.is_empty()
+        };
+        (writes, noted(&REMAPPED) || content_non_empty)
+    }
+
+    /// True when slot `index` was marked due by an in-place GPU shader write
+    /// (`"gpu"`, e.g. Virtual Texture road/terrain tile baking).
+    pub(crate) fn texture_slot_gpu_written(&self, index: u32) -> bool {
+        self.textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slots
+            .get(&index)
+            .is_some_and(|w| w.gpu_written)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2306,11 +2379,13 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let written = std::mem::take(&mut *self.content.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut ready = if written.is_empty() {
-            0
-        } else {
-            self.written_slots(written.into_iter(), frame)
-        };
+        let mut ready = 0;
+        if !written.other.is_empty() {
+            ready += self.written_slots_kind(written.other.into_iter(), frame, false);
+        }
+        if !written.gpu.is_empty() {
+            ready += self.written_slots_kind(written.gpu.into_iter(), frame, true);
+        }
         // Slots of textures moved out of a block being emptied ([`moved`]).
         let moved = std::mem::take(&mut *MOVED.lock().unwrap_or_else(|e| e.into_inner()));
         if !moved.is_empty() {
@@ -2356,7 +2431,17 @@ impl HostHeap {
     /// due at `frame`; one still waiting for its first upload is left as it
     /// is (that upload takes the bytes that are there by then). Slots
     /// tables read are left to their draws. Returns how many it made due.
+    #[cfg(test)]
     fn written_slots(&self, ranges: impl Iterator<Item = (u64, u64)>, frame: u64) -> usize {
+        self.written_slots_kind(ranges, frame, false)
+    }
+
+    fn written_slots_kind(
+        &self,
+        ranges: impl Iterator<Item = (u64, u64)>,
+        frame: u64,
+        gpu: bool,
+    ) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
@@ -2380,7 +2465,7 @@ impl HostHeap {
         CONTENT_SLOTS[0].fetch_add(held as u64, Relaxed);
         CONTENT_SLOTS[1].fetch_add(slots.len() as u64, Relaxed);
         for &slot in &slots {
-            textures.changed(slot, frame, frame);
+            textures.changed_with(slot, frame, frame, gpu);
         }
         slots.len()
     }
@@ -2559,10 +2644,7 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
-            });
+            let kept = old.is_some_and(|old| keep_stand_in(kin(&old, &view)));
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -2602,6 +2684,35 @@ impl HostHeap {
                 handle,
                 key,
                 late,
+                asked,
+            };
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+        });
+    }
+
+    /// [`HostHeap::texture_slot_flip`] for a sharper mip-level upload `job`
+    /// running on the copy queue: keeps the earlier view visible (no neutral
+    /// flash) until `job` has landed, then flips to the new view.
+    pub(crate) fn texture_slot_flip_ahead(
+        &self,
+        job: &crate::texture::ahead::Job,
+        index: u32,
+        handle: u64,
+    ) {
+        let key = record_key(handle);
+        if key == 0 {
+            return;
+        }
+        let heap = std::ptr::from_ref(self) as usize;
+        let asked = crate::host::now_ms();
+        job.then(move || {
+            let flip = Flip {
+                after: 0,
+                heap,
+                index,
+                handle,
+                key,
+                late: None,
                 asked,
             };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
@@ -3138,9 +3249,7 @@ impl HostHeap {
             return false;
         };
         let kin = kin(&old, &new);
-        if !is_texture_view(&old)
-            || !(kin == Kin::Same || crate::resource::room_lately() && kin.kept(KEEP_SHOWN))
-        {
+        if !is_texture_view(&old) || !keep_stand_in(kin) {
             return false;
         }
         let _made = self.made.lock(to);
@@ -3530,7 +3639,7 @@ impl HostHeap {
                 // And of another texture that can stand for it: black, then
                 // grey for a frame or two is what popped.
                 if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin.kept(KEEP_SHOWN);
+                    let kept = keep_stand_in(kin);
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -3564,10 +3673,7 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
-                });
+                let kept = old.is_some_and(|old| keep_stand_in(kin(&old, &view)));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -5131,6 +5237,32 @@ fn kin(old: &View, new: &View) -> Kin {
 /// with 0 it reads as zeros, then as the neutral texture).
 const KEEP_SHOWN: u8 = 1;
 
+/// Whether a slot written with a newer view should keep displaying the old
+/// texture until the new upload finishes. `Kin::Same` and `Kin::Sized` keep
+/// the earlier mip; `Kin::Moved` (different memory address with matching
+/// WxHxFormat, e.g. recycled dirt/normal-map slot reused for asphalt) is
+/// rejected by default unless `VICTORY_KEEP_MOVED=1` to prevent wrong-texture
+/// road/terrain flashes while driving.
+fn keep_stand_in(kin: Kin) -> bool {
+    if kin == Kin::Same {
+        return true;
+    }
+    if kin == Kin::Moved {
+        static ALLOW_MOVED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let allow = *ALLOW_MOVED.get_or_init(|| {
+            std::env::var("VICTORY_KEEP_MOVED")
+                .ok()
+                .is_some_and(|s| {
+                    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
+                })
+        });
+        if !allow {
+            return false;
+        }
+    }
+    crate::resource::room_lately() && kin.kept(KEEP_SHOWN)
+}
+
 /// Slots that showed a texture and were written with a view of another,
 /// since the start, by [`Kin`] (moved, sized, other, none), and those of
 /// them that kept what they showed.
@@ -5709,6 +5841,8 @@ mod tests {
         ] {
             assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
         }
+        assert!(keep_stand_in(Kin::Same));
+        assert!(!keep_stand_in(Kin::Moved));
     }
 
     /// A null 3D UAV made on the real device leaves it alive.
