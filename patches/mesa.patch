@@ -243,7 +243,7 @@ index 0000000..ec14814
 +
 +#endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
-index ea78270..d126e14 100644
+index ea78270..8db64e8 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 @@ -14,6 +14,7 @@
@@ -1695,7 +1695,18 @@ index ea78270..d126e14 100644
     if (bo->cpu_map)
        munmap(bo->cpu_map, bo->base.size);
  
-@@ -815,6 +2227,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
+@@ -567,7 +1979,9 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+    bo->va_handle = va_handle;
+ 
+    request.alloc_size = size;
+-   request.phys_alignment = alignment;
++   /* Align >= pte_fragment_size (2 MiB on GFX11) VRAM BOs physically as well as
++    * virtually so GPUVM installs 2 MiB huge-page PTEs when aliased into mirrors. */
++   request.phys_alignment = (initial_domain & RADEON_DOMAIN_VRAM) ? virt_alignment : alignment;
+ 
+    if (initial_domain & RADEON_DOMAIN_VRAM) {
+       request.preferred_heap |= AMDGPU_GEM_DOMAIN_VRAM;
+@@ -815,6 +2229,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
      */
     *out_bo = NULL;
  
@@ -1707,7 +1718,7 @@ index ea78270..d126e14 100644
     bo = CALLOC_STRUCT(radv_amdgpu_winsys_bo);
     if (!bo)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -1212,7 +2629,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
+@@ -1212,7 +2631,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
     /* Do not add the BO to the global list if it's a local BO because the
      * kernel maintains a list for us.
      */
@@ -1716,7 +1727,7 @@ index ea78270..d126e14 100644
        return VK_SUCCESS;
  
     /* Do not add the BO twice to the global list if the allbos debug
-@@ -1324,6 +2741,8 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1324,6 +2743,8 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.buffer_virtual_bind = radv_amdgpu_winsys_bo_virtual_bind;
     ws->base.buffer_get_flags_from_fd = radv_amdgpu_bo_get_flags_from_fd;
     ws->base.buffer_make_resident = radv_amdgpu_winsys_bo_make_resident;
@@ -1930,6 +1941,37 @@ index bf1236b..d56a894 100644
  
     /* Global BO list */
     struct {
+diff --git a/src/compiler/nir/nir_lower_memory_model.c b/src/compiler/nir/nir_lower_memory_model.c
+index 4f018f1..4352e8b 100644
+--- a/src/compiler/nir/nir_lower_memory_model.c
++++ b/src/compiler/nir/nir_lower_memory_model.c
+@@ -51,6 +51,26 @@ get_intrinsic_info(nir_intrinsic_instr *intrin, nir_variable_mode *modes,
+       *reads = true;
+       *writes = true;
+       break;
++   case nir_intrinsic_image_heap_load:
++   case nir_intrinsic_image_heap_sparse_load:
++   case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_sparse_load:
++      *modes = nir_var_image;
++      *reads = true;
++      break;
++   case nir_intrinsic_image_heap_store:
++   case nir_intrinsic_bindless_image_store:
++      *modes = nir_var_image;
++      *writes = true;
++      break;
++   case nir_intrinsic_image_heap_atomic:
++   case nir_intrinsic_image_heap_atomic_swap:
++   case nir_intrinsic_bindless_image_atomic:
++   case nir_intrinsic_bindless_image_atomic_swap:
++      *modes = nir_var_image;
++      *reads = true;
++      *writes = true;
++      break;
+    case nir_intrinsic_load_ssbo:
+       *modes = nir_var_mem_ssbo;
+       *reads = true;
 diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
 index fbb8d69..804260c 100644
 --- a/src/compiler/spirv/spirv_to_nir.c

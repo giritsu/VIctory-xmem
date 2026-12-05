@@ -238,7 +238,7 @@ struct Workers {
 /// How many threads are kept for [`wide`].
 fn wide_threads() -> usize {
     std::thread::available_parallelism()
-        .map_or(4, |n| n.get() / 4)
+        .map_or(4, |n| n.get() / 2)
         .clamp(2, 6)
 }
 
@@ -277,32 +277,41 @@ fn workers() -> &'static Workers {
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
+fn wide(mut jobs: Vec<Job>) {
     if jobs.len() < 2 {
         for job in jobs {
             job();
         }
         return;
     }
+    let mine = jobs.pop().unwrap();
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new((
+        std::sync::atomic::AtomicUsize::new(jobs.len()),
+        Mutex::new(false),
+        std::sync::Condvar::new(),
+    ));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             let left = left.clone();
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if left.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let mut done = left.1.lock().unwrap_or_else(|e| e.into_inner());
+                    *done = true;
+                    left.2.notify_all();
                 }
             }));
         }
     }
     workers.more.notify_all();
+    mine();
     loop {
+        if left.0.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let job = workers
             .jobs
             .lock()
@@ -313,9 +322,11 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    if left.0.load(Ordering::Acquire) > 0 {
+        let mut done = left.1.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done && left.0.load(Ordering::Acquire) > 0 {
+            done = left.2.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -323,19 +334,36 @@ fn wide(jobs: Vec<Job>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        work(0);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
+    // Batch atomic claims for large sweeps to avoid cache-line ping-pong,
+    // while keeping chunk=1 for small/heavy batches (e.g. texture detiles).
+    let chunk = if n >= threads * 16 {
+        (n / (threads * 8)).clamp(1, 16)
+    } else {
+        1
+    };
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    let start = next.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= n {
                         break;
                     }
-                    work(i);
+                    let end = (start + chunk).min(n);
+                    for i in start..end {
+                        work(i);
+                    }
                 }
             }) as Job
         })
@@ -655,6 +683,7 @@ impl Drop for Shadow {
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if let Some(card) = self.card.as_ref().filter(|card| card.on_card) {
             CARD_SIDE_BYTES[usize::from(self.window)].fetch_sub(card.size, Ordering::Relaxed);
+            CARD_RESERVED.fetch_sub(card.size, Ordering::Relaxed);
         }
     }
 }
@@ -1740,6 +1769,52 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+/// Bytes of two-sided copies whose card side is alive (counted against the
+/// card limit). Copies give theirs back in `Drop`; it was a running total of
+/// all ever placed, so after the limit had passed through it over a session
+/// every later copy went to the PC's memory whatever room the card had.
+static CARD_RESERVED: AtomicU64 = AtomicU64::new(0);
+
+/// Reserves `len` bytes of `used` within `most` and makes the card's buffer
+/// with `make`; the reservation is undone when the limit would be passed or
+/// `make` gives nothing.
+fn reserve_card<T>(
+    used: &AtomicU64,
+    len: u64,
+    most: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if used.fetch_add(len, Ordering::Relaxed) + len > most {
+        used.fetch_sub(len, Ordering::Relaxed);
+        return None;
+    }
+    let made = make();
+    if made.is_none() {
+        used.fetch_sub(len, Ordering::Relaxed);
+    }
+    made
+}
+
+#[cfg(test)]
+mod card_reserve_tests {
+    use super::*;
+
+    #[test]
+    fn the_count_is_of_copies_alive() {
+        let used = AtomicU64::new(0);
+        let most = 100;
+        assert_eq!(reserve_card(&used, 60, most, || Some(())), Some(()));
+        assert_eq!(used.load(Ordering::Relaxed), 60);
+        assert_eq!(reserve_card(&used, 60, most, || Some(())), None);
+        assert_eq!(used.load(Ordering::Relaxed), 60);
+        assert_eq!(reserve_card(&used, 30, most, || None::<()>), None);
+        assert_eq!(used.load(Ordering::Relaxed), 60);
+        used.fetch_sub(60, Ordering::Relaxed);
+        assert_eq!(reserve_card(&used, 100, most, || Some(())), Some(()));
+        assert_eq!(used.load(Ordering::Relaxed), 100);
+    }
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -1762,22 +1837,15 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past
     // that the side shaders see is in the PC's memory.
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = 4294967296;
     let size = len.next_multiple_of(1 << 16);
     let room = host
         .video_memory()
         .is_none_or(|[budget, used, ..]| used + size < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(size)?;
-    let on_card = if room && USED.fetch_add(size, Ordering::Relaxed) + size <= most {
-        host.uav_buffer(size).or_else(|| {
-            USED.fetch_sub(size, Ordering::Relaxed);
-            None
-        })
+    let on_card = if room {
+        reserve_card(&CARD_RESERVED, size, most, || host.uav_buffer(size))
     } else {
-        if room {
-            USED.fetch_sub(size, Ordering::Relaxed);
-        }
         None
     };
     let (buffer, on_card) = match on_card {

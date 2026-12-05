@@ -56,15 +56,12 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         physical.views.insert(op.at, s.clone());
     }
     victory_gpu::title_memory_remapped(base, len);
-    for op in ops {
-        let s = op.slice.as_ref().unwrap();
-        victory_gpu::title_memory_view(
-            op.at,
-            PAGE,
-            s.section.handle as usize,
-            (s.index * PAGE) as u64,
-        );
-    }
+    victory_gpu::title_memory_views_pages(
+        base,
+        len,
+        first.section.handle as usize,
+        (first.index * PAGE) as u64,
+    );
     static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     let pages = CALLS[0].fetch_add(ops.len() as u64, Ordering::Relaxed) + ops.len() as u64;
     if mode == Mode::Replace {
@@ -82,19 +79,21 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
     true
 }
 
-pub(super) fn apply(physical: &mut Physical, ops: Vec<Op>) -> bool {
-    let mut ops = ops.into_iter().peekable();
+pub(super) fn apply(physical: &mut Physical, ops: &[Op]) -> bool {
+    let mut i = 0;
     let mut ok = true;
-    while let Some(first) = ops.next() {
-        let kind = mode(physical, &first);
-        let mut group = vec![first];
-        while ops
-            .peek()
-            .is_some_and(|p| mode(physical, p) == kind && compatible(&group[0], p, group.len()))
+    while i < ops.len() {
+        let kind = mode(physical, &ops[i]);
+        let start = i;
+        i += 1;
+        while i < ops.len()
+            && mode(physical, &ops[i]) == kind
+            && compatible(&ops[start], &ops[i], i - start)
         {
-            group.push(ops.next().unwrap());
+            i += 1;
         }
-        if !run(physical, &group, kind) {
+        let group = &ops[start..i];
+        if !run(physical, group, kind) {
             tracing::warn!(
                 at = format_args!("{:#x}", group[0].at),
                 pages = group.len(),

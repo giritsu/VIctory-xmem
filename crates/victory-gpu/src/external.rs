@@ -3,11 +3,15 @@
 //! device, a title texture's host copy in the state the library is told,
 //! and the host list itself.
 
+use std::sync::OnceLock;
+
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 
 use crate::object::This;
+
+static UPSCALER_VERSION: OnceLock<String> = OnceLock::new();
 
 /// The host D3D12 device, created on first use; `None` without a host GPU.
 pub fn host_device() -> Option<ID3D12Device> {
@@ -43,6 +47,28 @@ impl Recording<'_> {
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
     }
+
+    /// The upscale just recorded feeds frame generation, when it is on.
+    pub fn frame_generation_inputs(&self, depth: This, motion: This, frame: FrameInputs) {
+        if !crate::framegen::enabled() {
+            return;
+        }
+        let (Some(depth), Some(motion)) = (
+            crate::resource::host_copy(depth),
+            crate::resource::host_copy(motion),
+        ) else {
+            return;
+        };
+        crate::framegen::record(
+            self.0,
+            crate::framegen::Inputs {
+                depth,
+                motion,
+                frame,
+                pose: None,
+            },
+        );
+    }
 }
 
 /// The producer recorded its output on the host's command list.
@@ -70,4 +96,40 @@ pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
         state.external_compute();
     });
     out
+}
+
+/// An upscale's constants that frame generation needs besides its depth and
+/// motion vectors, as the FidelityFX description has them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameInputs {
+    pub render: [u32; 2],
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub frame_time_ms: f32,
+    pub reset: bool,
+    /// Near, far, vertical field of view, metres per view-space unit.
+    pub camera: [f32; 4],
+    /// The upscale context's creation flags.
+    pub flags: u32,
+    pub depth_desc: [u32; 8],
+    pub motion_desc: [u32; 8],
+}
+
+/// Turns on AMD frame generation from `amd_fidelityfx_framegeneration_dx12.dll`
+/// in `dir`: the DLL's path, or why not. Before the first present.
+pub fn use_frame_generation(dir: &std::path::Path) -> Result<String, String> {
+    crate::framegen::load(dir)
+}
+
+/// Records the active FidelityFX upscaler version string (e.g. `"4.1.2"` or `"3.1.6"`).
+pub fn set_upscaler_version(version: String) {
+    let _ = UPSCALER_VERSION.set(version);
+}
+
+/// Returns `"FSR 3"` if a 3.x host upscaler was selected, otherwise `"FSR 4"`.
+pub(crate) fn upscaler_label() -> (&'static str, &'static str) {
+    match UPSCALER_VERSION.get() {
+        Some(v) if v.starts_with("3.") => ("FSR 3", "FSR3"),
+        _ => ("FSR 4", "FSR4"),
+    }
 }

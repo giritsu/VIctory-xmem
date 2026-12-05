@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Extracted ASCII shader debug identifier (e.g. `CS_ScreenProbes_...`), if embedded.
+    pub(crate) debug_name: Option<String>,
     #[cfg(windows)]
     pub(crate) material_fields: Option<&'static [u32]>,
     container: Vec<u8>,
@@ -108,6 +110,39 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Extracts an embedded ASCII shader identifier (e.g. `CS_ScreenProbes_...`) from container bytes.
+fn extract_debug_name(stage: &'static str, bytes: &[u8]) -> Option<String> {
+    if stage != "compute" {
+        return None;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for needle in [
+        b"CS_".as_slice(),
+        b"Raytrace",
+        b"TraceShadow",
+        b"RTDistant",
+        b"ScreenProbes",
+        b"IrradianceCache",
+    ] {
+        if let Some(pos) = bytes.windows(needle.len()).position(|w| w == needle) {
+            let mut start = pos;
+            while start > 0 && is_ident(bytes[start - 1]) {
+                start -= 1;
+            }
+            let mut end = pos + needle.len();
+            while end < bytes.len() && is_ident(bytes[end]) && end - start < 128 {
+                end += 1;
+            }
+            if end - start >= 5
+                && let Ok(s) = std::str::from_utf8(&bytes[start..end])
+            {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -121,6 +156,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                debug_name: extract_debug_name(stage, bytes),
                 #[cfg(windows)]
                 material_fields: (stage == "pixel")
                     .then(|| crate::material_demand::fields(&full.to_hex()[..16]))
@@ -448,17 +484,41 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Skipped by `VICTORY_RT_HYBRID` or `VICTORY_RT_SKIP` (selective RT pass skip).
+    #[cfg(windows)]
+    rt_skip: bool,
+    /// Optional RTGI transparent/alpha volume trace group (`VICTORY_RTGI_ALPHA_SKIP`;
+    /// only active when `builder_runs()` is true / RT ON).
+    #[cfg(windows)]
+    rtgi_group: RtgiGroup,
     #[cfg(windows)]
     native: Option<Box<NativeGraphics>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
 #[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RtgiGroup {
+    None,
+    /// Transparent/particle alpha GI volume trace (`CS_GatherAlphaVBuffer*`).
+    AlphaVBuffer,
+}
+
+#[cfg(windows)]
 struct NativeGraphics {
     key: u64,
     state: victory_shader::native::RenderState,
-    made: OnceLock<(host::Bound, Result<Arc<make::Pending>, &'static str>)>,
-    other: std::sync::atomic::AtomicBool,
+    fixed_triangle: bool,
+    variants: OnceLock<Box<NativeVariant>>,
+}
+
+// Each cell belongs to the title pipeline. A command list can borrow one
+// variant while another list adds or compiles a different target layout.
+#[cfg(windows)]
+struct NativeVariant {
+    bound: host::Bound,
+    made: Result<Arc<make::Pending>, &'static str>,
+    next: OnceLock<Box<NativeVariant>>,
 }
 
 /// Stage names, in description order.
@@ -481,21 +541,25 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        if let Some(name) = shader.debug_name.as_deref() {
+            tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, name, "first bind");
+        } else {
+            tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        }
     }
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
     if let Some(n) = &p.native {
-        return make::ready(n.made.get()?.1.as_ref().ok()?);
+        return make::ready(n.variants.get()?.made.as_ref().ok()?);
     }
     make::ready(&p.host)
 }
@@ -514,6 +578,7 @@ pub(crate) fn create_native_graphics(
     vertex: &[u8],
     pixel: Option<&[u8]>,
     state: victory_shader::native::RenderState,
+    fixed_triangle: bool,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -530,11 +595,13 @@ pub(crate) fn create_native_graphics(
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         builder: false,
+        rt_skip: false,
+        rtgi_group: RtgiGroup::None,
         native: Some(Box::new(NativeGraphics {
             key,
             state,
-            made: OnceLock::new(),
-            other: std::sync::atomic::AtomicBool::new(false),
+            fixed_triangle,
+            variants: OnceLock::new(),
         })),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -543,66 +610,78 @@ pub(crate) fn create_native_graphics(
 }
 
 #[cfg(windows)]
-pub(crate) fn is_native_graphics(this: This) -> bool {
-    !this.is_null() && pipeline(this).native.is_some()
+pub(crate) fn fixed_triangle(this: This) -> bool {
+    !this.is_null()
+        && pipeline(this)
+            .native
+            .as_ref()
+            .is_some_and(|n| n.fixed_triangle)
 }
 
 #[cfg(windows)]
-pub(crate) fn native_bind(this: This, bound: impl Fn() -> host::Bound) -> bool {
+pub(crate) fn host_pipeline_for_draw<'a>(
+    this: This,
+    bound: &host::Bound,
+) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
     let p = pipeline(this);
-    let Some(n) = &p.native else { return true };
-    let mut now = None;
-    let (first, made) = n.made.get_or_init(|| {
-        let b = bound();
-        now = Some(b.clone());
-        let made = host::GraphicsState::from_render_state(&n.state, &b).map(|g| {
-            let pending = Arc::new(make::Pending::new(p.shaders.clone(), Some(Box::new(g))));
-            make::early(&pending, false);
-            pending
-        });
-        match &made {
-            Ok(_) => {
-                crate::device::NATIVE_GRAPHICS[0]
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::info!(
-                    targets = ?b.targets.iter().map(|f| f.0).collect::<Vec<_>>(),
-                    depth = b.depth.0,
-                    samples = b.samples,
-                    topology = b.topology,
-                    "P.4: 0x1c8 pipeline 1c8_{:016x} started at its first draw",
-                    n.key
-                );
+    let Some(n) = &p.native else {
+        return make::ready(&p.host);
+    };
+    let variant = n.variant(&p.shaders, bound);
+    make::ready(variant.made.as_ref().ok()?)
+}
+
+#[cfg(windows)]
+impl NativeGraphics {
+    fn variant(&self, shaders: &[Arc<Shader>], bound: &host::Bound) -> &NativeVariant {
+        let mut cell = &self.variants;
+        loop {
+            let variant = cell.get_or_init(|| {
+                Box::new(NativeVariant {
+                    bound: bound.clone(),
+                    made: self.make_variant(shaders, bound),
+                    next: OnceLock::new(),
+                })
+            });
+            if variant.bound == *bound {
+                return variant;
             }
-            Err(why) => {
-                crate::device::NATIVE_GRAPHICS[1]
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+            cell = &variant.next;
+        }
+    }
+
+    fn make_variant(
+        &self,
+        shaders: &[Arc<Shader>],
+        bound: &host::Bound,
+    ) -> Result<Arc<make::Pending>, &'static str> {
+        use std::sync::atomic::Ordering;
+        let state =
+            host::GraphicsState::from_render_state(&self.state, bound).inspect_err(|why| {
+                crate::device::NATIVE_GRAPHICS[1].fetch_add(1, Ordering::Relaxed);
+                static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 if !seen.contains(why) {
-                    seen.push(why);
+                    seen.push(*why);
                     tracing::warn!(
-                        key = format_args!("{:016x}", n.key),
-                        "P.4: a 0x1c8 pipeline's state refused: {why} (logged once a reason)"
+                        key = format_args!("{:016x}", self.key),
+                        "0x1c8 target state refused: {why}"
                     );
                 }
-            }
-        }
-        (b, made)
-    });
-    if made.is_err() {
-        return false;
-    }
-    let same = match now {
-        Some(_) => true,
-        None => *first == bound(),
-    };
-    if !same && !n.other.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(
-            key = format_args!("{:016x}", n.key),
-            "P.4: a 0x1c8 pipeline drawn into other targets than at its first draw: those draws dropped"
+            })?;
+        let pending = Arc::new(make::Pending::new(shaders.to_vec(), Some(Box::new(state))));
+        make::early(&pending, false);
+        crate::device::NATIVE_GRAPHICS[0].fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            key = format_args!("{:016x}", self.key),
+            ?bound,
+            "queued native graphics variant"
         );
+        Ok(pending)
     }
-    same
 }
 
 /// Host pipelines queued and not made yet.
@@ -708,6 +787,161 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     }))
 }
 
+/// Whether a non-builder compute pipeline is selectively skipped by `VICTORY_RT_HYBRID`
+/// (1 = skip RT Reflections + RT Shadows while keeping RTGI ON; 2 = skip RT Reflections only;
+/// 3 = skip RT Shadows only) or `VICTORY_RT_SKIP` (comma-separated name substrings / 16-hex hashes).
+#[cfg(windows)]
+fn should_rt_skip(shaders: &[Arc<Shader>], builder: bool) -> bool {
+    if builder {
+        return false;
+    }
+    let [shader] = shaders else { return false };
+    if shader.stage != "compute" {
+        return false;
+    }
+    static RULES: OnceLock<Vec<String>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let mut out = Vec::new();
+        match std::env::var("VICTORY_RT_HYBRID").ok().as_deref().map(str::trim) {
+            Some("1") => {
+                for p in [
+                    "raytracevbuffer",
+                    "rayprepass",
+                    "rtreflection",
+                    "raytracedreflection",
+                    "traceshadowrays",
+                    "rtdistantshadow",
+                    "raytraceshadow",
+                    "rtshadow",
+                ] {
+                    out.push(p.to_owned());
+                }
+            }
+            Some("2") => {
+                for p in [
+                    "raytracevbuffer",
+                    "rayprepass",
+                    "rtreflection",
+                    "raytracedreflection",
+                ] {
+                    out.push(p.to_owned());
+                }
+            }
+            Some("3") => {
+                for p in [
+                    "traceshadowrays",
+                    "rtdistantshadow",
+                    "raytraceshadow",
+                    "rtshadow",
+                ] {
+                    out.push(p.to_owned());
+                }
+            }
+            _ => {}
+        }
+        if let Ok(extra) = std::env::var("VICTORY_RT_SKIP") {
+            for pat in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(pat.to_ascii_lowercase());
+            }
+        }
+        if !out.is_empty() {
+            tracing::info!(patterns = ?out, "RT hybrid/skip active for compute dispatches");
+        }
+        out
+    });
+    if rules.is_empty() {
+        return false;
+    }
+    let name_lc = shader
+        .debug_name
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let hash_lc = shader.hash.to_ascii_lowercase();
+    let matched = rules
+        .iter()
+        .any(|pat| hash_lc == *pat || (!name_lc.is_empty() && name_lc.contains(pat.as_str())));
+    if matched {
+        tracing::info!(
+            hash = %shader.hash,
+            name = shader.debug_name.as_deref().unwrap_or("?"),
+            "RT hybrid: skipping compute pipeline"
+        );
+    }
+    matched
+}
+
+#[cfg(windows)]
+fn classify_rtgi_group(shaders: &[Arc<Shader>], builder: bool) -> RtgiGroup {
+    if builder {
+        return RtgiGroup::None;
+    }
+    let [shader] = shaders else {
+        return RtgiGroup::None;
+    };
+    if shader.stage != "compute" {
+        return RtgiGroup::None;
+    }
+    let Some(name) = shader.debug_name.as_deref() else {
+        return RtgiGroup::None;
+    };
+    let name_lc = name.to_ascii_lowercase();
+    let group = if name_lc.contains("gatheralphavbuffer") {
+        RtgiGroup::AlphaVBuffer
+    } else {
+        RtgiGroup::None
+    };
+    if group != RtgiGroup::None && rtgi_alpha_skip() {
+        tracing::info!(
+            hash = %shader.hash,
+            name,
+            ?group,
+            "RTGI: classified optional alpha volume compute pipeline"
+        );
+    }
+    group
+}
+
+/// Optional skip of `CS_GatherAlphaVBuffer*` (`VICTORY_RTGI_ALPHA_SKIP=1`; RT ON only).
+#[cfg(windows)]
+fn rtgi_alpha_skip() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        let on = std::env::var("VICTORY_RTGI_ALPHA_SKIP")
+            .ok()
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("RTGI alpha volume trace skipped (VICTORY_RTGI_ALPHA_SKIP=1; RT ON only)");
+        }
+        on
+    })
+}
+
+#[cfg(windows)]
+fn rtgi_skip_for_group(group: RtgiGroup, alpha_skip: bool) -> bool {
+    match group {
+        RtgiGroup::None => false,
+        RtgiGroup::AlphaVBuffer => alpha_skip,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_rt_skipped(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    if p.rt_skip {
+        return true;
+    }
+    // Optional alpha volume skip applies strictly to RT ON (`builder_runs()`)
+    // so RT OFF behavior and visuals are never altered.
+    if p.rtgi_group != RtgiGroup::None && builder_runs() {
+        return rtgi_skip_for_group(p.rtgi_group, rtgi_alpha_skip());
+    }
+    false
+}
+
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
@@ -733,6 +967,10 @@ fn hand_out(
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
+    let rt_skip = should_rt_skip(&shaders, builder);
+    #[cfg(windows)]
+    let rtgi_group = classify_rtgi_group(&shaders, builder);
+    #[cfg(windows)]
     make::early(
         &host,
         !builder && shaders.len() == 1 && shaders[0].stage == "compute",
@@ -751,6 +989,10 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        rt_skip,
+        #[cfg(windows)]
+        rtgi_group,
         #[cfg(windows)]
         native: None,
         shaders,
@@ -818,6 +1060,8 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         builder: false,
+        rt_skip: false,
+        rtgi_group: RtgiGroup::None,
         native: None,
         shaders: Vec::new(),
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -993,6 +1237,8 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+#[cfg(any(windows, test))]
+mod flush;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
@@ -1151,5 +1397,14 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rtgi_alpha_skip_is_opt_in() {
+        assert!(!rtgi_skip_for_group(RtgiGroup::None, false));
+        assert!(!rtgi_skip_for_group(RtgiGroup::None, true));
+        assert!(!rtgi_skip_for_group(RtgiGroup::AlphaVBuffer, false));
+        assert!(rtgi_skip_for_group(RtgiGroup::AlphaVBuffer, true));
     }
 }

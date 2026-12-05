@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
@@ -12,13 +12,14 @@ use crate::inplace::Placed;
 mod cpu_reservation;
 pub mod lazy;
 pub(crate) mod residency;
-pub use residency::window_on_card;
 pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
 
 const K64: usize = 64 << 10;
 
 pub const CELL: usize = 4 << 20;
 pub const SPACE: (usize, usize) = (CELL, 1 << 37);
+// Native BVH bounds add the start and length in 64-byte nodes as a dword.
+const _: () = assert!(SPACE.1 >> 6 <= u32::MAX as usize);
 
 const APPLICATION_INFO: u32 = 0;
 const INSTANCE_CREATE_INFO: u32 = 1;
@@ -30,6 +31,9 @@ const MEMORY_MAP_INFO: u32 = 1_000_271_000;
 const MEMORY_UNMAP_INFO: u32 = 1_000_271_001;
 const MEMORY_ALIAS_INFO_RADV: u32 = 1_000_999_001;
 const API_1_4: u32 = (1 << 22) | (4 << 12);
+const AMD_VENDOR_ID: u32 = 0x1002;
+const INTEGRATED_GPU: u32 = 1;
+const DISCRETE_GPU: u32 = 2;
 const OPAQUE_WIN32: u32 = 2;
 const DEVICE_LOCAL: u32 = 1;
 const HOST_VISIBLE: u32 = 2;
@@ -242,6 +246,53 @@ unsafe impl Sync for Um {}
 
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
+/// CPU windows `[start, end)` of non-paged contiguous VRAM pools so
+/// [`window_on_card`] sees them even though `residency` only tracks paged pools.
+static STATIC_CARD_WINDOWS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// VRAM headroom kept free for dynamic paged pools before static write-combined
+/// pools are pinned as contiguous non-paged VRAM (2 MiB huge pages).
+const STATIC_CARD_HEADROOM: u64 = 2 << 30;
+
+fn static_vram_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STATIC_VRAM").is_none_or(|v| v != "0"))
+}
+
+fn static_window_add(window: usize, bytes: usize) {
+    if window == 0 || bytes == 0 {
+        return;
+    }
+    STATIC_CARD_WINDOWS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((window, window.saturating_add(bytes)));
+}
+
+fn static_window_remove(window: usize) {
+    if window == 0 {
+        return;
+    }
+    STATIC_CARD_WINDOWS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(start, _)| start != window);
+}
+
+fn static_window_on_card(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    STATIC_CARD_WINDOWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(start, stop)| at < stop && end > start)
+}
+
+/// Whether any page in `[at, at + len)` of a pool window currently resides on
+/// the card (either in a static contiguous VRAM pool or in a paged pool).
+pub fn window_on_card(at: usize, len: usize) -> bool {
+    static_window_on_card(at, len) || residency::window_on_card(at, len)
+}
 
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
@@ -448,14 +499,25 @@ pub(crate) fn mirror_wanted() {
 }
 
 pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const REACH: usize = 0xE000_0000;
-    get()?;
-    let (lowest, highest) = if card {
-        (REACH, SPACE.1)
+    if card {
+        own_in(bytes, true, (REACH, SPACE.1))
     } else {
-        (SPACE.0, REACH)
-    };
+        own_in(bytes, false, (SPACE.0, REACH))
+    }
+}
+
+/// [`own`] on the card, where records' 32-bit locators reach it through the
+/// first mirror (`victory_shader::emit::RECORDS_SPACE` and up, the first
+/// mirror's stride).
+pub(crate) fn own_records_reach(bytes: usize) -> Option<usize> {
+    own_in(bytes, true, (SPACE.0, SPACE.0 + STRIDE))
+}
+
+/// [`own`] between `lowest` and `highest`.
+fn own_in(bytes: usize, card: bool, (lowest, highest): (usize, usize)) -> Option<usize> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    get()?;
     let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: (highest - 1) as *mut c_void,
@@ -507,18 +569,12 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    let default_room = reached
-        .saturating_sub(CARD_KEPT_FOR_HOST)
-        .max(CARD_FOR_TITLE_AT_LEAST);
-    let room = std::env::var("VICTORY_CARD_TITLE_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(default_room, |mb| {
-            (mb << 20)
-                .min(reached.saturating_sub(4 << 30))
-                .max(CARD_FOR_TITLE_AT_LEAST)
-        });
-    Some((kind as u32, room))
+    Some((
+        kind as u32,
+        reached
+            .saturating_sub(CARD_KEPT_FOR_HOST)
+            .max(CARD_FOR_TITLE_AT_LEAST),
+    ))
 }
 
 fn load() -> Option<Um> {
@@ -539,6 +595,17 @@ fn load() -> Option<Um> {
     let map2: Map2 = symbol(library, c"vkMapMemory2")?;
     let unmap2: Unmap2 = symbol(library, c"vkUnmapMemory2")?;
 
+    // The legacy lsfg-vk layer looks up presentation commands on every
+    // device, even this one, which never creates a swapchain. Advertise them
+    // only when the launcher explicitly selected a legacy LSFG profile.
+    let legacy_lsfg = std::env::var("VICTORY_LSFG_V1_BRIDGE").is_ok_and(|value| value == "1");
+    let surface = [
+        c"VK_KHR_surface".as_ptr().cast::<u8>(),
+        c"VK_KHR_win32_surface".as_ptr().cast::<u8>(),
+    ];
+    if legacy_lsfg {
+        tracing::info!("unified memory: exposing WSI for the legacy frame generation layer");
+    }
     let application = ApplicationInfo {
         kind: APPLICATION_INFO,
         next: std::ptr::null(),
@@ -555,8 +622,12 @@ fn load() -> Option<Um> {
         application: &application,
         layers: 0,
         layer_names: std::ptr::null(),
-        extensions: 0,
-        extension_names: std::ptr::null(),
+        extensions: if legacy_lsfg { surface.len() as u32 } else { 0 },
+        extension_names: if legacy_lsfg {
+            surface.as_ptr()
+        } else {
+            std::ptr::null()
+        },
     };
     let mut instance = 0usize;
     if unsafe { create_instance(&instance_info, std::ptr::null(), &mut instance) } != 0 {
@@ -565,23 +636,43 @@ fn load() -> Option<Um> {
     let mut count = 8u32;
     let mut devices = [0usize; 8];
     unsafe { enumerate(instance, &mut count, devices.as_mut_ptr()) };
-    let mut picked = None;
-    for &physical in &devices[..count as usize] {
+    let mut discrete = None;
+    let mut integrated = None;
+    for &physical in devices.iter().take(count as usize) {
         let mut p: DeviceProperties = unsafe { std::mem::zeroed() };
         unsafe { properties(physical, &mut p) };
-        if p.vendor == 0x1002 && p.kind == 2 {
-            picked = Some(physical);
-            break;
+        if p.vendor != AMD_VENDOR_ID {
+            continue;
+        }
+        match p.kind {
+            DISCRETE_GPU => {
+                discrete = Some(physical);
+                break;
+            }
+            INTEGRATED_GPU if integrated.is_none() => integrated = Some(physical),
+            _ => {}
         }
     }
-    let physical = picked?;
+    // Preserve the discrete Radeon preference, including on systems with an
+    // eGPU, but allow the integrated Radeon when it is the only AMD adapter.
+    let (physical, is_integrated) = match discrete {
+        Some(physical) => (physical, false),
+        None => (integrated?, true),
+    };
     let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
     unsafe { memory_properties(physical, &mut memory) };
     let kinds = &memory.kinds[..memory.types as usize];
     let ram = kinds
         .iter()
         .position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
-    let vram = card_memory(&memory);
+    let vram = if is_integrated {
+        // RADV exposes device-local heaps on APUs too, but they still draw
+        // from system RAM. Avoid migrating title pages into the VRAM carveout.
+        tracing::info!("unified memory: integrated Radeon, title pages stay in system RAM");
+        None
+    } else {
+        card_memory(&memory)
+    };
 
     let priority = 1.0f32;
     let queue = QueueCreateInfo {
@@ -592,7 +683,10 @@ fn load() -> Option<Um> {
         count: 1,
         priorities: &priority,
     };
-    let extension = c"VK_KHR_external_memory_win32".as_ptr().cast::<u8>();
+    let extensions = [
+        c"VK_KHR_external_memory_win32".as_ptr().cast::<u8>(),
+        c"VK_KHR_swapchain".as_ptr().cast::<u8>(),
+    ];
     let device_info = DeviceCreateInfo {
         kind: DEVICE_CREATE_INFO,
         next: std::ptr::null(),
@@ -601,8 +695,8 @@ fn load() -> Option<Um> {
         queue_infos: &queue,
         layers: 0,
         layer_names: std::ptr::null(),
-        extensions: 1,
-        extension_names: &extension,
+        extensions: 1 + u32::from(legacy_lsfg),
+        extension_names: extensions.as_ptr(),
         features: std::ptr::null(),
     };
     let mut device = 0usize;
@@ -673,7 +767,43 @@ fn load() -> Option<Um> {
         card_mb_for_title = vram.map_or(0, |(_, room)| room >> 20),
         "unified memory: title graphics memory is the card driver's own, shown to the title where it asks"
     );
+    calibrate_reads(&um);
     Some(um)
+}
+
+/// Picks how the CPU reads title memory on the card (texture refreshes,
+/// copies of buffers): [`crate::safecopy::calibrate`] on 2 MiB of the
+/// card's memory, let go again.
+fn calibrate_reads(um: &Um) {
+    const BYTES: usize = 2 << 20;
+    let Some((kind, _)) = um.vram else {
+        return;
+    };
+    let Some((memory, window)) = um.memory_of(BYTES as u64, kind) else {
+        return;
+    };
+    // SAFETY: the mapping of the memory just made, ours alone until it is
+    // freed below.
+    let (plain, streaming) = unsafe {
+        std::ptr::write_bytes(window as *mut u8, 0x5a, BYTES);
+        crate::safecopy::calibrate(window as *const u8, BYTES)
+    };
+    unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+    let chosen = crate::safecopy::streaming_reads();
+    crate::pull::CARD_READ_MB_S.store(
+        if chosen { streaming } else { plain } as u64,
+        Ordering::Relaxed,
+    );
+    tracing::info!(
+        rep_movsb_mb_s = format_args!("{plain:.0}"),
+        streaming_mb_s = format_args!("{streaming:.0}"),
+        "unified memory: the CPU reads the card's memory by {}",
+        if chosen {
+            "streaming loads"
+        } else {
+            "rep movsb"
+        }
+    );
 }
 
 fn get() -> Option<&'static Um> {
@@ -835,9 +965,22 @@ impl Um {
         } else {
             if pool.vram {
                 LIVE_VRAM.fetch_sub(pool.bytes, Ordering::Relaxed);
+                static_window_remove(pool.window);
             }
             unsafe { (self.free)(self.device, pool.memory, std::ptr::null()) };
         }
+    }
+
+    fn static_card_room(&self, bytes: u64) -> bool {
+        let Some((_, room)) = self.vram else {
+            return false;
+        };
+        let headroom = STATIC_CARD_HEADROOM.min(room / 4);
+        LIVE_VRAM
+            .load(Ordering::Relaxed)
+            .saturating_add(bytes)
+            .saturating_add(headroom)
+            <= room
     }
 
     fn card_room(&self, bytes: u64) -> bool {
@@ -1025,8 +1168,8 @@ pub(crate) fn card_tests_nodes() -> bool {
 }
 
 /// Where the card holds title memory, for a shader that runs the node test
-/// on it (`victory_shader::emit::USER_MEMORY_CARD`): the card's address of
-/// the first title byte it holds in 256-byte units (two dwords), that byte's
+/// on it (`victory_shader::emit::USER_MEMORY_CARD`): a biased BVH64 base
+/// (two dwords) from the GPU address of its first title byte, that byte's
 /// title address in 64-byte nodes, and how many nodes follow it at the
 /// addresses the title's follow at. All 0 until the first mirror is made.
 pub(crate) fn card_words() -> [u32; 4] {
@@ -1056,9 +1199,11 @@ fn card_reaches(state: &State) {
         });
     }
     let end = (SPACE.0 + (chunks - 1) * STRIDE + CHUNK).min(SPACE.1);
-    CARD_WORDS[0].store((first >> 8) as u32, Ordering::Release);
-    CARD_WORDS[1].store((first >> 40) as u32 & 0xff, Ordering::Release);
-    CARD_WORDS[2].store((SPACE.0 >> 6) as u32, Ordering::Release);
+    let first_node = (SPACE.0 >> 6) as u32;
+    let [lo, hi] = victory_shader::emit::bvh64_base_words(first, first_node);
+    CARD_WORDS[0].store(lo, Ordering::Release);
+    CARD_WORDS[1].store(hi, Ordering::Release);
+    CARD_WORDS[2].store(first_node, Ordering::Release);
     CARD_WORDS[3].store(((end - SPACE.0) >> 6) as u32, Ordering::Release);
 }
 
@@ -1074,13 +1219,25 @@ pub fn require() {
 
 pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
     let um = get()?;
-    let paged = paged && um.paging();
-    let (memory, window, vram) = if paged {
+    let static_card = combined && paged && static_vram_on() && um.static_card_room(bytes);
+    let (memory, window, vram, paged) = if static_card
+        && let Some((memory, window)) = um.card_memory(bytes)
+    {
+        tracing::info!(
+            mb = bytes >> 20,
+            "unified memory: write-combined pool backed by contiguous VRAM (2 MiB pages)"
+        );
+        (memory, window, true, false)
+    } else if paged && um.paging() {
         let (window, card) = um.paged_memory(bytes, combined)?;
-        (0, window, card)
+        (0, window, card, true)
     } else {
-        um.memory(bytes, combined)?
+        let (memory, window, vram) = um.memory(bytes, combined)?;
+        (memory, window, vram, false)
     };
+    if vram && !paged {
+        static_window_add(window, bytes as usize);
+    }
     let mut state = um.state();
     let id = state
         .pools
@@ -1126,7 +1283,54 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     }
     let bytes = pool.bytes;
     if pool.paged {
+        if !pool.card && static_vram_on() && um.static_card_room(bytes) {
+            drop(state);
+            if let Some((memory, window)) = um.card_memory(bytes) {
+                let mut state = um.state();
+                let Some(pool) = state
+                    .pools
+                    .get_mut(id as usize)
+                    .and_then(Option::as_mut)
+                    .filter(|pool| pool.paged && !pool.card && !pool.dead && pool.views == 0)
+                else {
+                    drop(state);
+                    LIVE_VRAM.fetch_sub(bytes, Ordering::Relaxed);
+                    unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+                    return None;
+                };
+                let old = std::mem::replace(&mut pool.window, window);
+                pool.memory = memory;
+                pool.paged = false;
+                pool.card = false;
+                pool.vram = true;
+                drop(state);
+                STATS[0].fetch_sub(bytes, Ordering::Relaxed);
+                STATS[1].fetch_add(bytes, Ordering::Relaxed);
+                let closed = lazy::pool_closing(id as usize);
+                residency::closed(id as usize);
+                um.paged_gone(old);
+                drop(closed);
+                static_window_add(window, bytes as usize);
+                lazy::pool_opened(id as usize, window, bytes);
+                tracing::info!(
+                    id,
+                    mb = bytes >> 20,
+                    "unified memory: a pool of physical pages starts on the card as contiguous VRAM (2 MiB pages), the title maps it write-combined"
+                );
+                return Some(window);
+            }
+            state = um.state();
+            if !state
+                .pools
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|pool| pool.paged && !pool.card && !pool.dead && pool.views == 0)
+            {
+                return None;
+            }
+        }
         residency::combined(id as usize);
+        let pool = state.pools.get_mut(id as usize)?.as_mut()?;
         if pool.card || !um.card_room(bytes) {
             return None;
         }
@@ -1166,6 +1370,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     }
     let (memory, window) = um.card_memory(bytes)?;
     let old = std::mem::replace(&mut pool.memory, memory);
+    pool.window = window;
     pool.vram = true;
     drop(state);
     STATS[0].fetch_sub(bytes, Ordering::Relaxed);
@@ -1173,6 +1378,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     let closed = lazy::pool_closing(id as usize);
     unsafe { (um.free)(um.device, old, std::ptr::null()) };
     drop(closed);
+    static_window_add(window, bytes as usize);
     lazy::pool_opened(id as usize, window, bytes);
     tracing::info!(
         id,
@@ -1791,7 +1997,7 @@ pub(crate) fn line() -> Option<String> {
         tracing::info!("{line}");
     }
     Some(format!(
-        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM; texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
+        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM, {} MiB copied back by the card ({:.1} s); texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
         s[0] >> 20,
         s[1] >> 20,
         s[2],
@@ -1801,7 +2007,43 @@ pub(crate) fn line() -> Option<String> {
         s[6],
         s[7],
         VRAM_READ.load(Ordering::Relaxed) >> 20,
+        crate::pull::PULLED[0].load(Ordering::Relaxed) >> 20,
+        crate::pull::PULLED[1].load(Ordering::Relaxed) as f64 / 1e6,
         skipped >> 20,
         read >> 20
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How fast the processor reads the card's memory each way
+    /// ([`crate::safecopy::calibrate`], on 4 MiB of it), and which way
+    /// [`calibrate_reads`] picked when the driver was loaded (ignored: a
+    /// measurement on the card).
+    #[test]
+    #[ignore]
+    fn card_read_speed() {
+        const BYTES: usize = 4 << 20;
+        let Some(um) = get() else {
+            println!("no unified memory: not the RADV that setup.sh builds");
+            return;
+        };
+        let Some((kind, _)) = um.vram else {
+            println!("the card's memory is out of the processor's reach (resizable BAR off)");
+            return;
+        };
+        let (memory, window) = um.memory_of(BYTES as u64, kind).expect("card memory");
+        // SAFETY: the mapping of the memory just made, ours alone until it
+        // is freed below.
+        let (plain, streaming) = unsafe {
+            std::ptr::write_bytes(window as *mut u8, 0x5a, BYTES);
+            crate::safecopy::calibrate(window as *const u8, BYTES)
+        };
+        unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+        println!(
+            "the card's memory, four threads at once: rep movsb {plain:.0} MB/s, streaming loads {streaming:.0} MB/s"
+        );
+    }
 }

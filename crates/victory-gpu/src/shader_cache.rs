@@ -85,12 +85,17 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = format!("version {}", victory_shader::TRANSLATOR_VERSION).into_bytes();
+        // This fork's own number beside upstream's (`victory_shader::fork`).
+        bytes.extend_from_slice(
+            format!(" fork {}", victory_shader::FORK_TRANSLATOR_REVISION).as_bytes(),
+        );
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // So are the switches of the ray tracing structures.
         for name in [
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_BVH_FAULTS",
             "VICTORY_PACK16",
             "VICTORY_ASSUME_DESCRIPTOR_STRIDE",
             "VICTORY_NAN_GUARD",
@@ -104,6 +109,10 @@ fn build() -> [u8; 32] {
             "VICTORY_FRONT_FACE_FLOAT",
             "VICTORY_VIEW_IDENTITY",
             "VICTORY_QUAD_GUARD",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_GLASS_DITHER_OFF",
+            "VICTORY_GLASS_DIRT_OPACITY",
+            "VICTORY_KILL_CONTINUE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -112,8 +121,30 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // Textures found at the places their records carry
+        // (`VICTORY_RECORD_PLACES`): only when on, so that the translations
+        // made without it stay valid.
+        let carried = victory_shader::emit::records_carry_places();
+        if carried != 0 {
+            bytes.extend_from_slice(b"record places carried\0");
+            bytes.extend_from_slice(&carried.to_le_bytes());
+        }
+        // Buffers read by the ranges their records carry
+        // (`VICTORY_RECORD_RANGES`): likewise only when on.
+        if victory_shader::emit::records_carry_ranges() {
+            bytes.extend_from_slice(b"record ranges carried\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        if victory_shader::emit::uniform_guest_loads() {
+            bytes.extend_from_slice(b"uniform guest scalar load handles");
+        }
+        if victory_shader::emit::cluster_guest_loads() {
+            bytes.extend_from_slice(b"bounded guest global load clusters v3");
+        }
+        if victory_shader::emit::reuse_guest_pages() {
+            bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

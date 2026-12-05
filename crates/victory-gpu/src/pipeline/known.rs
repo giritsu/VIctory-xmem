@@ -63,6 +63,62 @@ struct Recorder {
 
 static BOOK: OnceLock<Option<Recorder>> = OnceLock::new();
 
+/// Fewer pipelines than this known at the start: a first run. Reading the game
+/// files finds under 3,000; one run of the title declares over 90,000.
+const FIRST_RUN_BELOW: usize = 20_000;
+
+/// A first run ends once this long passes without a new pipeline.
+pub(crate) const FIRST_RUN_QUIET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a first run can end and start again by itself: under `run.sh`,
+/// which answers the restart flag, with preparation on, and not a benchmark.
+fn restarts_itself() -> bool {
+    victory_core::menu::state_dir().is_some()
+        && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0")
+        && !victory_core::bench::running()
+}
+
+/// Whether the first run has seen what it is for: the title's own pipelines,
+/// and none new for a while.
+pub(crate) fn first_run_over(known: usize, idle: std::time::Duration) -> bool {
+    known >= FIRST_RUN_BELOW && idle >= FIRST_RUN_QUIET
+}
+
+/// Saves what the first run learned and ends the game, asking `run.sh` to
+/// start it again: that start prepares the pipelines. Returns only if the
+/// request cannot be written.
+pub(crate) fn end_first_run() {
+    let Some(state) = victory_core::menu::state_dir() else {
+        return;
+    };
+    flush();
+    let asked = std::fs::create_dir_all(&state)
+        .and_then(|()| std::fs::write(victory_core::menu::restart_flag(&state), ""));
+    if let Err(e) = asked {
+        tracing::warn!(error = %e, "first run: no restart, the request was not written");
+        *LEARNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+    tracing::info!("first run: pipelines learned, restarting to prepare them");
+    std::process::exit(0);
+}
+
+/// In a first run: the pipelines known, and when the last new one came.
+static LEARNING: Mutex<Option<(usize, std::time::Instant)>> = Mutex::new(None);
+
+fn learned(known: usize, first: bool) {
+    let mut learning = LEARNING.lock().unwrap_or_else(|e| e.into_inner());
+    if first || learning.is_some() {
+        *learning = Some((known, std::time::Instant::now()));
+    }
+}
+
+/// In a first run: the pipelines known, and the time since the last new one.
+pub(crate) fn learning() -> Option<(usize, std::time::Duration)> {
+    let learning = *LEARNING.lock().unwrap_or_else(|e| e.into_inner());
+    learning.map(|(known, at)| (known, at.elapsed()))
+}
+
 fn book() -> Option<&'static Recorder> {
     BOOK.get_or_init(|| {
         let dir = super::library::folder()?;
@@ -90,6 +146,11 @@ fn book() -> Option<&'static Recorder> {
             shaders = shaders.len(),
             "title pipelines known from earlier runs"
         );
+        let first = keys.len() < FIRST_RUN_BELOW && restarts_itself();
+        if first {
+            victory_core::bench::set_first_run();
+        }
+        learned(keys.len(), first);
         Some(Recorder {
             writer: writer::Writer::start(flush).ok()?,
             book: Mutex::new(Book {
@@ -118,6 +179,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
     }
+    learned(book.keys.len(), false);
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
@@ -152,6 +214,7 @@ pub fn flush() {
 
 /// Gives the existing writer a short chance to save after the fatal GPU report.
 pub fn flush_on_gpu_failure() {
+    DURABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(Some(recorder)) = BOOK.get() {
         recorder
             .writer
@@ -159,12 +222,22 @@ pub fn flush_on_gpu_failure() {
     }
 }
 
+/// Whether appends are flushed to the disk: only once the GPU failed (the
+/// machine may not live long after). Otherwise the system writes them when
+/// it will. A flush forces a journal commit, which on a rotating disk the
+/// title keeps busy waits seconds, and Wine's server (one thread opening and
+/// closing files for the whole process) waits on that journal with it, and
+/// with the server every thread of ours (see `prepared::save`). A crash
+/// without the flush loses the last appends, or leaves a record cut short:
+/// the files are read up to their last whole record (`book`).
+static DURABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn flush_book(book: &Mutex<Book>) {
     // The timer and shutdown may both flush. Keep their writes in order while
     // allowing the title to note more pipelines during disk I/O.
     static WRITER: Mutex<()> = Mutex::new(());
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let (dir, mut new, added) = {
+    let (dir, mut new, added, total) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
         if book.added == 0 && book.new[0].is_empty() {
             return;
@@ -173,6 +246,7 @@ fn flush_book(book: &Mutex<Book>) {
             book.dir.clone(),
             std::mem::take(&mut book.new),
             std::mem::take(&mut book.added),
+            book.keys.len(),
         )
     };
     for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
@@ -182,7 +256,9 @@ fn flush_book(book: &Mutex<Book>) {
             .open(dir.join(file))
             .and_then(|mut f| {
                 append_bytes(&mut f, bytes)?;
-                f.sync_data()?;
+                if DURABLE.load(std::sync::atomic::Ordering::Relaxed) {
+                    f.sync_data()?;
+                }
                 Ok(())
             });
         if let Err(e) = written {
@@ -199,7 +275,7 @@ fn flush_book(book: &Mutex<Book>) {
             return;
         }
     }
-    tracing::info!(pipelines = added, "title pipelines written down");
+    tracing::info!(pipelines = added, total, "title pipelines written down");
 }
 
 /// A failed append may already have written a prefix of a record.
@@ -258,6 +334,38 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
         (at, n) = (at + 4 + size, n + 1);
     }
     at as u64
+}
+
+/// Whether a warm worker's end, as `victory warm` words it, means the driver's
+/// compiler crashed or hung on its pipeline: an exception code (`0xC...`,
+/// what a worker ends with on a crash) or no answer in time. An ordinary exit
+/// code is not: a worker that could not write its cache (a full disk exits
+/// with 2) leaves a pipeline the compiler never failed on.
+pub fn ends_compiler(why: &str) -> bool {
+    let Some(code) = why.trim().strip_prefix("exit code: ") else {
+        return true;
+    };
+    let code = code.trim();
+    let code = match code.strip_prefix("0x").or_else(|| code.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => code.parse::<i64>().ok().map(|c| c as u32),
+    };
+    code.is_none_or(|c| c >= 0xC000_0000)
+}
+
+/// The pipeline a line of `warm-bad.txt` leaves out: its first word, unless the
+/// line is a comment or the rest records an end that is not the compiler's
+/// ([`ends_compiler`]); lists written before that check named those too.
+pub fn bad_line_key(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    if line.starts_with('#') {
+        return None;
+    }
+    let (key, why) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    if key.is_empty() || (!why.trim().is_empty() && !ends_compiler(why)) {
+        return None;
+    }
+    Some(key)
 }
 
 /// The key of each pipeline known in `dir`, as the early list has it.
@@ -426,14 +534,20 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
     }
     let next = AtomicUsize::new(0);
     let repaired = AtomicUsize::new(0);
+    let skipped = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..super::prepared::jobs().min(ranges.len()))
             .map(|_| {
                 scope.spawn(|| -> std::io::Result<()> {
                     while let Some(bytes) = ranges.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if !crate::shader_cache::on_disk(&build, bytes) {
-                            crate::shader_cache::precompile(bytes)
-                                .map_err(std::io::Error::other)?;
+                            if let Err(err) = crate::shader_cache::precompile(bytes) {
+                                let s = skipped.fetch_add(1, Ordering::Relaxed) + 1;
+                                if s <= 5 {
+                                    tracing::warn!(%err, "skipping untranslatable shader during repair");
+                                }
+                                continue;
+                            }
                             if !crate::shader_cache::on_disk(&build, bytes) {
                                 return Err(std::io::Error::other("shader translation not saved"));
                             }
@@ -451,8 +565,17 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
             w.join()
                 .map_err(|_| std::io::Error::other("shader worker stopped"))??;
         }
+        let s = skipped.load(Ordering::Relaxed);
+        if s != 0 {
+            println!("{s} untranslatable shaders skipped during repair");
+        }
         Ok(())
     })
+}
+
+/// Worker count shared by standalone and pre-game pipeline preparation.
+pub fn preparation_jobs() -> usize {
+    super::prepared::jobs()
 }
 
 pub fn prepare_start() -> std::io::Result<()> {
@@ -520,6 +643,12 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
+    if entries.is_empty() {
+        return;
+    }
+    // The card is opened before the first pipeline is named: opening it is
+    // not that pipeline's time (`victory warm` limits each one's).
+    let _ = crate::host::host();
     for n in which {
         let Some(entry) = entries.get(n) else {
             continue;
@@ -712,6 +841,29 @@ impl GraphicsState {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_crashes_and_hangs_end_the_compiler() {
+        assert!(super::ends_compiler("exit code: 0xc0000005"));
+        assert!(super::ends_compiler("exit code: -1073741819"));
+        assert!(super::ends_compiler("unresponsive for 45 s"));
+        assert!(super::ends_compiler("ended the compiler in a run: []"));
+        assert!(!super::ends_compiler("exit code: 2"));
+        assert!(!super::ends_compiler("exit code: 1"));
+    }
+
+    #[test]
+    fn bad_lines_without_a_compiler_failure_name_nothing() {
+        assert_eq!(super::bad_line_key("k1 exit code: 0xc0000005"), Some("k1"));
+        assert_eq!(
+            super::bad_line_key("k2 ended the compiler in a run: []"),
+            Some("k2")
+        );
+        assert_eq!(super::bad_line_key("k3"), Some("k3"));
+        assert_eq!(super::bad_line_key("k4 exit code: 2"), None);
+        assert_eq!(super::bad_line_key("# k5 exit code: 0xc0000005"), None);
+        assert_eq!(super::bad_line_key(""), None);
+    }
     use super::*;
 
     #[test]

@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ambient;
+#[cfg(windows)]
+mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -39,6 +41,8 @@ pub mod external;
 mod faultbook;
 pub(crate) mod fence;
 pub mod frame;
+#[cfg(windows)]
+mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod gpuvm;
 #[cfg(windows)]
@@ -58,7 +62,11 @@ mod material_demand;
 mod memory;
 pub mod object;
 #[cfg(windows)]
+mod pillarbox;
+#[cfg(windows)]
 pub mod pipeline;
+#[cfg(windows)]
+mod card_pool;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -79,6 +87,8 @@ pub(crate) mod query;
 pub(crate) mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
+#[cfg(windows)]
+mod pull;
 #[cfg(windows)]
 mod residency;
 pub mod resource;
@@ -142,7 +152,7 @@ pub(crate) fn two(x: f64) -> f64 {
 #[cfg(windows)]
 pub use inplace::{
     page_shown_at, title_memory_freeing, title_memory_section, title_memory_section_gone,
-    title_memory_view,
+    title_memory_view, title_memory_views_pages,
 };
 #[cfg(windows)]
 pub use watch::{

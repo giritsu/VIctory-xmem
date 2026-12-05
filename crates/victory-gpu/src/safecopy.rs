@@ -11,7 +11,8 @@
 //! block we guard ourselves and lets the copy go on, and otherwise sends it
 //! to its failing exit.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Barrier, OnceLock};
 
 std::arch::global_asm!(
     ".globl victory_safe_copy",
@@ -209,7 +210,135 @@ pub(crate) unsafe fn read_wc(dst: *mut u8, src: *const u8, len: usize) -> bool {
     true
 }
 
+/// Whether the card's memory is read by streaming loads (`movntdqa`) and
+/// not by `rep movsb`: whichever [`calibrate`] found faster on this machine.
+/// Reads through the BAR are slow either way, and how slow depends on the
+/// processor: an i7-13700K with an RX 7900 XTX (2026-12-01) read 87 MB/s by
+/// `rep movsb` and 59 by streaming loads on one thread, and with seven
+/// threads at once (the refreshes of [`crate::shadow::wide_each`]) 97 and
+/// 24-28: the streaming loads of several threads stall each other.
+static STREAMING: AtomicBool = AtomicBool::new(true);
+
+/// Whether [`read_wc`] currently uses streaming loads (`movntdqa`).
+pub(crate) fn streaming_reads() -> bool {
+    STREAMING.load(Ordering::Relaxed)
+}
+
+fn parse_wc_read_override(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "streaming" | "movntdqa" | "on" | "true" => Some(true),
+        "0" | "plain" | "rep_movsb" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Optional override for [`read_wc`]: `VICTORY_WC_READ=streaming` (or `movntdqa`/`1`)
+/// forces streaming loads; `=plain` (or `rep_movsb`/`0`) forces `rep movsb`.
+fn wc_read_override() -> Option<bool> {
+    let value = std::env::var("VICTORY_WC_READ").ok()?;
+    parse_wc_read_override(&value)
+}
+
+/// Times both ways of reading `len` bytes of the card's memory mapped at
+/// `window` (four persistent worker threads synchronized by barriers so OS/Wine
+/// thread creation jitter is never timed, with one warmup round followed by
+/// best of five rounds) and keeps the faster for [`read_wc`], streaming loads
+/// only if clearly so (unless overridden by `VICTORY_WC_READ`).
+/// Returns the MB/s of each: `rep movsb`, streaming loads.
+///
+/// The rounds take turns, each way first in every other one: timed one after
+/// the other on half a MiB, the way timed first lost by half at the title's
+/// start (run play-1201-1751: 46 and 85 MB/s) and won by as much in a test
+/// process (103 and 63).
+///
+/// # Safety
+/// `window` must be `len` readable bytes that no one writes meanwhile.
+pub(crate) unsafe fn calibrate(window: *const u8, len: usize) -> (f64, f64) {
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 5;
+    const MODE_PLAIN: u8 = 0;
+    const MODE_STREAMING: u8 = 1;
+    const MODE_STOP: u8 = 2;
+    let part = (len / THREADS) & !63;
+    if part == 0 {
+        if let Some(forced) = wc_read_override() {
+            STREAMING.store(forced, Ordering::Relaxed);
+        }
+        return (0.0, 0.0);
+    }
+    let from = window as usize;
+    // The threads' buffers, written once ahead: no first touch is timed.
+    let mut buffers: Vec<Vec<u8>> = (0..THREADS).map(|_| vec![1u8; part]).collect();
+    let mode = AtomicU8::new(MODE_PLAIN);
+    let start = Barrier::new(THREADS + 1);
+    let done = Barrier::new(THREADS + 1);
+    let mut best = [f64::MAX; 2];
+
+    std::thread::scope(|s| {
+        for (k, to) in buffers.iter_mut().enumerate() {
+            let mode = &mode;
+            let start = &start;
+            let done = &done;
+            s.spawn(move || {
+                let src = (from + k * part) as *const u8;
+                loop {
+                    start.wait();
+                    match mode.load(Ordering::Acquire) {
+                        MODE_STOP => break,
+                        MODE_STREAMING => {
+                            // SAFETY: the caller's readable window; `to` is ours.
+                            unsafe { victory_wc_lines(to.as_mut_ptr(), src, part / 64) };
+                        }
+                        _ => {
+                            // SAFETY: the caller's readable window; `to` is ours.
+                            unsafe { victory_safe_copy(to.as_mut_ptr(), src, part) };
+                        }
+                    }
+                    done.wait();
+                }
+            });
+        }
+
+        let run_once = |streaming: bool| -> f64 {
+            mode.store(
+                if streaming { MODE_STREAMING } else { MODE_PLAIN },
+                Ordering::Release,
+            );
+            start.wait();
+            let started = crate::clock::Instant::now();
+            done.wait();
+            started.elapsed().as_secs_f64()
+        };
+
+        // Warmup both paths once to flush prior WC writes, wake PCIe link/clocks,
+        // and settle Wine worker scheduling before timing.
+        let _ = run_once(false);
+        let _ = run_once(true);
+
+        for round in 0..ROUNDS {
+            for streaming in [round % 2 == 1, round % 2 == 0] {
+                let took = run_once(streaming);
+                best[usize::from(streaming)] = best[usize::from(streaming)].min(took);
+            }
+        }
+
+        mode.store(MODE_STOP, Ordering::Release);
+        start.wait();
+    });
+
+    let [plain, streaming] = best.map(|took| (part * THREADS) as f64 / took.max(1e-9) / 1e6);
+    // A tie goes to `rep movsb`: streaming loads were the ones that stalled
+    // each other with more threads than are timed here (87 and 89 MB/s at the
+    // title's start in run play-1201-1814).
+    let picked = wc_read_override().unwrap_or(streaming > plain * 1.15);
+    STREAMING.store(picked, Ordering::Relaxed);
+    (plain, streaming)
+}
+
 unsafe fn read_wc_at(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if !STREAMING.load(Ordering::Relaxed) {
+        return unsafe { victory_safe_copy(dst, src, len) != 0 };
+    }
     let head = ((src as usize).wrapping_neg() & 63).min(len);
     let lines = (len - head) / 64;
     let tail = head + lines * 64;
@@ -302,6 +431,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The two ways of reading the card's memory that [`calibrate`] picks
+    /// between copy the same bytes, at every length and alignment.
+    #[test]
+    fn both_ways_of_reading_card_memory_copy_alike() {
+        assert!(on());
+        let (a, b) = (Pages::new(1 << 20), Pages::new(1 << 16));
+        a.fill();
+        // SAFETY: our allocation, which no one writes meanwhile.
+        let (plain, streaming) = unsafe { calibrate(a.0, a.1) };
+        assert!(plain > 0.0 && streaming > 0.0);
+        let picked = STREAMING.load(Ordering::Relaxed);
+        for streaming in [false, true] {
+            STREAMING.store(streaming, Ordering::Relaxed);
+            for len in [0usize, 1, 63, 64, 65, 127, 4095, 4096, 4097, 60_000] {
+                for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2), (0, 64)] {
+                    // SAFETY: inside the two allocations.
+                    unsafe {
+                        std::ptr::write_bytes(b.0, 0xEE, b.1);
+                        assert!(read_wc_at(b.0.add(da), a.0.add(sa), len));
+                        let (to, from) = (
+                            std::slice::from_raw_parts(b.0, b.1),
+                            std::slice::from_raw_parts(a.0, a.1),
+                        );
+                        assert_eq!(
+                            to[da..da + len],
+                            from[sa..sa + len],
+                            "streaming {streaming}"
+                        );
+                        assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
+                    }
+                }
+            }
+        }
+        STREAMING.store(picked, Ordering::Relaxed);
     }
 
     /// What the copies cost (ignored: a measurement): 64 KiB pieces of
@@ -460,6 +625,19 @@ mod tests {
             );
         }
         pages
+    }
+
+    #[test]
+    fn wc_read_override_parses_modes() {
+        for v in ["streaming", "MOVNTDQA", " 1 ", "true", "on"] {
+            assert_eq!(parse_wc_read_override(v), Some(true), "{v}");
+        }
+        for v in ["plain", "rep_movsb", "0", "false", "OFF"] {
+            assert_eq!(parse_wc_read_override(v), Some(false), "{v}");
+        }
+        for v in ["", "auto", "unknown"] {
+            assert_eq!(parse_wc_read_override(v), None, "{v}");
+        }
     }
 
     /// A copy into a guard page fails, and the page stays a guard page.

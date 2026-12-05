@@ -148,7 +148,9 @@ fn start(list: &ID3D12GraphicsCommandList) -> Option<usize> {
 
 pub(crate) struct Scope<'a>(
     Option<(&'a ID3D12GraphicsCommandList, usize, &'static str, u64)>,
-    #[allow(dead_code)] Option<super::tiles::Scope>,
+    #[cfg(feature = "diagnostics")]
+    #[allow(dead_code)]
+    Option<super::tiles::Scope>,
 );
 
 impl Drop for Scope<'_> {
@@ -166,6 +168,7 @@ impl Drop for Scope<'_> {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn port<'a>(
     get: impl FnOnce() -> &'a ID3D12GraphicsCommandList,
     label: &'static str,
@@ -199,7 +202,13 @@ pub(crate) fn sample<'a>(
         return None;
     }
     let list = get();
-    start(list).map(|pair| Scope(Some((list, pair, label, 32)), None))
+    start(list).map(|pair| {
+        Scope(
+            Some((list, pair, label, 32)),
+            #[cfg(feature = "diagnostics")]
+            None,
+        )
+    })
 }
 
 /// The second stamp of the dispatch just recorded, and its pair read back.
@@ -317,7 +326,7 @@ pub(crate) fn line(frames: f64) {
     );
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
-    for (pso, (kind, n, t)) in top.into_iter().take(12) {
+    for (pso, (kind, n, t)) in top.into_iter().take(25) {
         let name = sums.names.get(&pso).map_or("?", String::as_str);
         tracing::info!(
             "renderer port RT: dispatches by their own stamps per frame: {:.2} ms in {:.1} ({}) {name}",

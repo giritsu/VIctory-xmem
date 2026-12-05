@@ -13,7 +13,9 @@
 //! the states the title gives, see `victory_gpu::external`). The rest passes
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
 //! values, the resource descriptions, the context. Only the upscaler: other
-//! effects (frame generation) are refused.
+//! effects the title asks for (frame generation) are refused. The host makes
+//! its own from the upscale's depth and motion with
+//! `VICTORY_FIDELITYFX_FRAMEGEN=1` (`victory_gpu::framegen`).
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -49,6 +51,7 @@ const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
 const GET_RENDER_RESOLUTION: u64 = 0x1_0003;
+const GET_JITTER_PHASE_COUNT: u64 = 0x1_0004;
 const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
 
 #[repr(C)]
@@ -130,6 +133,17 @@ struct MemoryUsageWithDevice {
     flags: u32,
     usage: *mut c_void,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GetJitterPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    out_phase_count: *mut i32,
+}
+
+const _: () = assert!(size_of::<GetJitterPhaseCount>() == 0x20);
 
 #[repr(C)]
 struct ProviderVersion {
@@ -236,13 +250,29 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     let (host, version) = load(dir)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
+    victory_gpu::external::set_upscaler_version(version.clone());
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
     Ok(())
 }
 
+/// AMD frame generation on the frames the host upscales, from `dir`.
+pub fn use_frame_generation(dir: &Path) -> Result<String, String> {
+    victory_gpu::external::use_frame_generation(dir)
+}
+
 /// Whether the host's FidelityFX serves the title's.
-pub(crate) fn serving() -> bool {
+pub fn serving() -> bool {
     HOST.get().is_some()
+}
+
+/// AMD FidelityFX SDK jitter phase count formula: `ceil(8 * (display / render)^2)`,
+/// clamped to `[8, 256]` so the title's modulo (`+0x28f03e8`) can never divide by zero.
+fn fallback_jitter_phase_count(render_width: u32, display_width: u32) -> i32 {
+    if render_width == 0 || display_width == 0 {
+        return 8;
+    }
+    let ratio = f64::from(display_width) / f64::from(render_width);
+    (8.0 * ratio * ratio).ceil().clamp(8.0, 256.0) as i32
 }
 
 fn load(dir: &Path) -> Result<(Host, String), String> {
@@ -332,6 +362,12 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
         ));
     }
     let mut available = Vec::new();
+    let mut fallback_3_1 = None;
+    let mut held_4_1 = None;
+    // VICTORY_FSR_PROVIDER=3.1: the analytic FSR 3.1 upscaler even where the
+    // FSR 4.1 network is offered (a card without matrix units runs that one
+    // slowly; 3.1 costs a fraction of it).
+    let prefer_3_1 = std::env::var("VICTORY_FSR_PROVIDER").is_ok_and(|v| v.trim().starts_with('3'));
     for (id, name) in ids.into_iter().zip(names).take(count as usize) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
@@ -339,10 +375,26 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
                 .to_string_lossy()
                 .into_owned();
             if is_fsr_4_1(&name) {
-                return Ok((id, name));
+                if !prefer_3_1 {
+                    return Ok((id, name));
+                }
+                held_4_1 = Some((id, name.clone()));
+            }
+            if name.starts_with("3.1.") {
+                fallback_3_1 = Some((id, name.clone()));
             }
             available.push(name);
         }
+    }
+    if let Some(provider) = fallback_3_1 {
+        return Ok(provider);
+    }
+    if let Some(provider) = held_4_1 {
+        tracing::warn!(
+            "VICTORY_FSR_PROVIDER=3.1: no 3.1 provider offered; using {}",
+            provider.1
+        );
+        return Ok(provider);
     }
     Err(format!(
         "no FSR 4.1 provider for this adapter (available: {})",
@@ -383,10 +435,67 @@ fn host_state(state: u32) -> Option<u32> {
     })
 }
 
+/// The upscaler's own exposure, a creation flag the title sets.
+const AUTO_EXPOSURE: u32 = 0x20;
+
+/// `VICTORY_FSR_AUTO_EXPOSURE=0`: the host's upscaler is made without its own
+/// exposure, which the title asks for. FSR 4's INT8 build (RDNA 3) works its
+/// input out with it and the shade comes out at about half its brightness;
+/// without it, at 1 (or the pre-exposure below), it comes out at 80-90%.
+fn without_auto_exposure() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_AUTO_EXPOSURE").unwrap_or_default();
+        match set.trim() {
+            "0" => {
+                tracing::info!("FidelityFX: the upscaler is made without its own exposure");
+                true
+            }
+            "" | "1" => false,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    "VICTORY_FSR_AUTO_EXPOSURE ignored: only 0 turns the upscaler's own exposure off"
+                );
+                false
+            }
+        }
+    })
+}
+
+/// `VICTORY_FSR_PRE_EXPOSURE=<value>`: the pre-exposure every upscaling
+/// tells the host, in place of the title's (it sends 1). The upscaler divides its
+/// input by it and multiplies its output by it again, so the picture keeps
+/// its level; below 1 it works on brighter values, which FSR 4's INT8 build
+/// keeps more of in the shade (0.25 with `VICTORY_FSR_AUTO_EXPOSURE=0`: the
+/// shade as without FSR).
+fn pre_exposure() -> Option<f32> {
+    static PRE: OnceLock<Option<f32>> = OnceLock::new();
+    *PRE.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_PRE_EXPOSURE").unwrap_or_default();
+        let set = set.trim();
+        if set.is_empty() {
+            return None;
+        }
+        let pre = set
+            .parse::<f32>()
+            .ok()
+            .filter(|pre| pre.is_finite() && *pre > 0.0);
+        match pre {
+            Some(pre) => tracing::info!(pre, "FidelityFX: pre-exposure set"),
+            None => tracing::warn!(
+                value = set,
+                "VICTORY_FSR_PRE_EXPOSURE ignored: it takes a number above 0 (0 does not turn it off); the title's own is kept"
+            ),
+        }
+        pre
+    })
+}
+
 extern "C" fn ffxCreateContext(
     context: *mut *mut c_void,
     desc: *mut Header,
-    memory: *const c_void,
+    _memory: *const c_void,
 ) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
@@ -406,6 +515,9 @@ extern "C" fn ffxCreateContext(
     }
     // SAFETY: an upscaler description, by its type.
     let mut upscale = Box::new(unsafe { desc.cast::<CreateUpscale>().read() });
+    if without_auto_exposure() {
+        upscale.flags &= !AUTO_EXPOSURE;
+    }
     let mut backend = Box::new(Backend {
         header: Header {
             kind: HOST_BACKEND,
@@ -423,7 +535,7 @@ extern "C" fn ffxCreateContext(
     });
     backend.header.next = &raw mut requested.header;
     // SAFETY: a PC chain; the title's later descriptions live for the call.
-    let code = unsafe { (host.create)(context, &mut upscale.header, memory) };
+    let code = unsafe { (host.create)(context, &mut upscale.header, null()) };
     if code != OK {
         tracing::error!(code, render = ?upscale.max_render, output = ?upscale.max_output, flags = format_args!("{:#x}", upscale.flags), "FidelityFX: the host refused the title's upscaler");
         return code;
@@ -443,7 +555,9 @@ extern "C" fn ffxCreateContext(
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
     if query_code != OK
         || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1)
+        || !name
+            .as_deref()
+            .is_some_and(|n| is_fsr_4_1(n) || n.starts_with("3.1."))
     {
         tracing::warn!(
             query_code,
@@ -451,7 +565,7 @@ extern "C" fn ffxCreateContext(
             "FidelityFX created a different provider than the requested 4.1"
         );
         // SAFETY: the PC provider just created the context with this allocator.
-        unsafe { (host.destroy)(context, memory) };
+        unsafe { (host.destroy)(context, null()) };
         return NO_PROVIDER;
     }
     // SAFETY: a successful SDK creation wrote an opaque context into this slot.
@@ -478,7 +592,7 @@ extern "C" fn ffxCreateContext(
     OK
 }
 
-extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_void) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -500,7 +614,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     // The guest releases a context after submitting its frames. The host
     // may still be executing their lists, even after guest Execute returns.
     victory_gpu::external::finish_submitted();
-    let code = unsafe { (host.destroy)(context, memory) };
+    let code = unsafe { (host.destroy)(context, null()) };
     if code == OK {
         *live = false;
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -545,6 +659,30 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: as above.
     let code = unsafe { (host.query)(context, desc) };
+    if kind == GET_JITTER_PHASE_COUNT {
+        // SAFETY: a jitter-phase-count query, by its type.
+        let query = unsafe { *desc.cast::<GetJitterPhaseCount>() };
+        if !query.out_phase_count.is_null() {
+            // SAFETY: caller-provided output pointer.
+            let phases = unsafe { *query.out_phase_count };
+            if code != OK || phases <= 0 {
+                let fallback =
+                    fallback_jitter_phase_count(query.render_width, query.display_width);
+                // SAFETY: caller-provided output pointer.
+                unsafe { *query.out_phase_count = fallback };
+                once!(
+                    warn,
+                    code,
+                    phases,
+                    render_width = query.render_width,
+                    display_width = query.display_width,
+                    fallback,
+                    "FidelityFX jitter phase count query returned invalid count; using SDK formula fallback"
+                );
+                return OK;
+            }
+        }
+    }
     if kind == GET_RENDER_RESOLUTION && code != OK {
         tracing::warn!(
             code,
@@ -640,6 +778,7 @@ fn record_dispatch(
     output_size: [u32; 2],
 ) -> u32 {
     let output = dispatch.resources[6].resource.cast::<Object>();
+    let title = *dispatch;
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     let mut backing_extents = [None; 7];
@@ -696,13 +835,23 @@ fn record_dispatch(
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
+    if let Some(pre) = pre_exposure() {
+        dispatch.settings[3] = pre.to_bits();
+    }
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        list.frame_generation_inputs(
+            title.resources[1].resource.cast::<Object>(),
+            title.resources[2].resource.cast::<Object>(),
+            frame_inputs(&title, ctx.creation.description.flags),
+        );
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                pre_exposure = f32::from_bits(dispatch.settings[3]),
+                flags = format_args!("{:#x}", ctx.creation.description.flags),
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
     } else {
@@ -713,6 +862,21 @@ fn record_dispatch(
         );
     }
     code
+}
+
+fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
+    let f = |i: usize| f32::from_bits(d.settings[i]);
+    victory_gpu::external::FrameInputs {
+        render: d.render_size,
+        jitter: d.jitter,
+        motion_scale: d.motion_scale,
+        frame_time_ms: f(2),
+        reset: d.settings[4] & 0xff != 0,
+        camera: [f(5), f(6), f(7), f(8)],
+        flags,
+        depth_desc: d.resources[1].description,
+        motion_desc: d.resources[2].description,
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -834,5 +998,16 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    #[test]
+    fn jitter_phase_count_fallback_is_always_nonzero() {
+        assert_eq!(fallback_jitter_phase_count(1920, 1920), 8);
+        assert_eq!(fallback_jitter_phase_count(1280, 1920), 18);
+        assert_eq!(fallback_jitter_phase_count(1056, 1920), 27);
+        assert_eq!(fallback_jitter_phase_count(1024, 1920), 29);
+        assert_eq!(fallback_jitter_phase_count(960, 1920), 32);
+        assert_eq!(fallback_jitter_phase_count(0, 1920), 8);
+        assert_eq!(fallback_jitter_phase_count(1920, 0), 8);
     }
 }
