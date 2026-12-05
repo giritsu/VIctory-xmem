@@ -11,6 +11,7 @@ pub mod dxbc;
 pub mod dxil;
 pub mod emit;
 mod envs;
+mod fork;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -31,6 +32,7 @@ pub const TRANSLATOR_VERSION: u32 = 20;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
+pub use fork::FORK_TRANSLATOR_REVISION;
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };

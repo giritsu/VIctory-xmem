@@ -76,6 +76,20 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Increments the reference count if it is non-zero; returns `false` if the
+/// last reference was already released and the object is being dropped.
+///
+/// The caller must guarantee `this` cannot be freed while `try_add_ref` runs
+/// (for example by holding the registry lock `Drop` acquires before freeing).
+pub(crate) fn try_add_ref(this: This) -> bool {
+    // SAFETY: caller holds the lock `Drop` must acquire before freeing `this`.
+    let refs = &unsafe { &*this }.refs;
+    refs.fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+        (n > 0).then(|| n + 1)
+    })
+    .is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -412,6 +426,21 @@ mod tests {
             S_OK
         );
         this
+    }
+
+    #[test]
+    fn try_add_ref_succeeds_only_while_count_is_nonzero() {
+        let obj = new_test_object();
+        assert!(try_add_ref(obj));
+        assert_eq!(release_boxed::<Object>(obj), 1);
+        // Simulate a concurrent drop that already decremented refs from 1 -> 0
+        // before freeing the backing memory.
+        // SAFETY: `obj` is still allocated until we call `release_boxed` or `Box::from_raw`.
+        unsafe { &*obj }.refs.store(0, Ordering::Relaxed);
+        assert!(!try_add_ref(obj));
+        // Restore count to 1 so cleanup frees `Box<Object>` cleanly.
+        unsafe { &*obj }.refs.store(1, Ordering::Relaxed);
+        assert_eq!(release_boxed::<Object>(obj), 0);
     }
 
     #[test]

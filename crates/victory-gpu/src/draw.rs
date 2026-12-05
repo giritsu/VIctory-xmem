@@ -619,10 +619,14 @@ pub(crate) struct State {
     /// stage). Default `0` is conservatively dirty.
     gpu_exec_clean: u8,
     gpu_mem_clean: u8,
-    /// Whether a full legacy global UAV barrier has flushed BVH writes on this
-    /// list since the last BVH builder, raw-address store, or buffer copy.
-    /// Default `false` is conservatively dirty for cross-list safety.
+    /// Whether a full legacy global UAV barrier (or scoped Enhanced Barrier)
+    /// has flushed BVH writes on this list since the last BVH builder,
+    /// raw-address store, or buffer copy. Default `false` is conservatively
+    /// dirty for cross-list safety.
     bvh_clean: bool,
+    /// Whether copy-destination writes on this list have been flushed to
+    /// shaders. Default `false` is conservatively dirty for cross-list safety.
+    copy_clean: bool,
     /// Reusable scratch buffers for `State::memory_ready` (zero per-dispatch allocs).
     mem_addresses: Vec<u64>,
     mem_written: Vec<u64>,
@@ -1010,13 +1014,12 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
 /// How often a texture uploaded from memory that read all zeros is looked
-/// at again: after this many frames, then twice, four and eight times that,
-/// for as long as its view stays and it reads so. The title commits a
-/// texture's pages, writes its view, and streams or decompresses into it
-/// later; its host copy kept the zeros until the next of the usual looks
-/// (up to 400 frames apart), a black surface under the layers drawn over
-/// it. A look reads 48 KiB.
-const BLANK_RECHECK_FRAMES: u64 = 8;
+/// at again: after this many frames, then twice and four times that (capped
+/// at 16 frames), for as long as its view stays and it reads so. The title
+/// commits a texture's pages, writes its view, and streams or decompresses
+/// into it later; keeping the recheck short prevents black building walls
+/// from lingering for tens of seconds. A look reads 48 KiB.
+const BLANK_RECHECK_FRAMES: u64 = 4;
 
 /// Since the start: whole uploads of textures picked by index from memory
 /// that read all zeros, and of those found filled by a later look.
@@ -1400,6 +1403,7 @@ impl State {
         self.gpu_exec_clean = 0;
         self.gpu_mem_clean = 0;
         self.bvh_clean = false;
+        self.copy_clean = false;
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1642,6 +1646,7 @@ impl State {
         self.gpu_exec_clean = 0;
         self.gpu_mem_clean = 0;
         self.bvh_clean = false;
+        self.copy_clean = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2251,14 +2256,34 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 if uses_card && crate::pipeline::builder_runs() && !self.bvh_clean {
-                    let barrier = D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        ..Default::default()
-                    };
-                    // SAFETY: an open list; global UAV barrier flushes BVH builder writes
-                    // before hardware image_bvh64_intersect_ray reads raw title addresses.
-                    unsafe { l.ResourceBarrier(&[barrier]) };
-                    self.synced_all();
+                    if let Some(precise) = l.precise() {
+                        let copy_dirty = !self.copy_clean;
+                        // SAFETY: an open list; scoped Enhanced Barrier flushes BVH
+                        // builder/copy writes before hardware image_bvh64_intersect_ray
+                        // reads raw title addresses, without stalling graphics draws.
+                        unsafe {
+                            crate::waits::record(
+                                precise,
+                                &crate::waits::bvh_sync(compute, copy_dirty),
+                            )
+                        };
+                        self.synced(crate::waits::COMPUTE);
+                        self.bvh_clean = true;
+                        if !compute {
+                            self.gpu_exec_clean |= crate::waits::COMPUTE;
+                            self.gpu_mem_clean |= crate::waits::COMPUTE;
+                            self.copy_clean = true;
+                        }
+                    } else {
+                        let barrier = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            ..Default::default()
+                        };
+                        // SAFETY: an open list; global UAV barrier flushes BVH builder writes
+                        // before hardware image_bvh64_intersect_ray reads raw title addresses.
+                        unsafe { l.ResourceBarrier(&[barrier]) };
+                        self.synced_all();
+                    }
                 }
                 if use_ != crate::memory::Use::Reads {
                     self.bvh_clean = false;
@@ -3770,15 +3795,15 @@ impl State {
         use crate::texture::action_memory::phase;
         let mut measure = crate::texture::action_memory::Pass::start();
         let memory = crate::host::host().and_then(|h| h.video_memory());
-        let per_frame = {
-            let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
-            base
-        };
+        let per_frame = texture_frame_budget_override()
+            .unwrap_or_else(|| staging_budget_per_frame(memory.map(|[budget, ..]| budget)));
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
+        static SYNC_SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
+            SYNC_SPENT.store(0, Ordering::Relaxed);
         }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
@@ -3884,8 +3909,9 @@ impl State {
         // stalls the entire frame and starves the GPU during fast city
         // streaming. Keep normal passes at `25 ms` (override with
         // `VICTORY_TEXTURE_PASS_MS`) so async `texture::ahead` stays steadily
-        // fed without backing up, expanding to `80 ms` only during massive
-        // initial-load backlogs (`on_time >= 2048`).
+        // fed without backing up, expanding to `80 ms` during large streaming
+        // waves (`on_time >= 2048`) so `due` drains promptly instead of piling
+        // up to 10,000+ slots.
         let base_ms = {
             static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             *MS.get_or_init(|| {
@@ -3899,6 +3925,25 @@ impl State {
             (per_frame * 2, std::time::Duration::from_millis(base_ms.max(80)))
         } else {
             (per_frame, std::time::Duration::from_millis(base_ms))
+        };
+        // Separate per-frame cap for synchronous fallback uploads (`ahead.is_none()`):
+        // those detile and stage on the main submitting thread (`Batch::refresh_textures`),
+        // so capping them prevents 50–127 MB single-frame sender stalls while async
+        // `texture::ahead` workers keep draining at full speed.
+        let sync_base = {
+            static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *MB.get_or_init(|| {
+                std::env::var("VICTORY_TEXTURE_SYNC_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|mb| mb.clamp(4, 128) << 20)
+                    .unwrap_or(12 << 20)
+            })
+        };
+        let sync_limit = if on_time >= 2048 {
+            sync_base.saturating_add(sync_base / 2).max(20 << 20)
+        } else {
+            sync_base
         };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -3989,9 +4034,11 @@ impl State {
                         since != 0 && pages.iter().any(|&(_, version)| version > since)
                     });
                 watch = prior.map(|_| pages.as_ref().map_or(0, |(now, _)| *now));
+                let is_blank = print == crate::texture::blank_print(len);
                 let trusted = pages.is_some()
                     && prior.is_some_and(|since| since != 0)
                     && !notified
+                    && !is_blank
                     && !(frame + u64::from(index)).is_multiple_of(600);
                 let (same, blank) = if trusted {
                     (true, false)
@@ -4051,8 +4098,8 @@ impl State {
                     // the later looks instead.
                     let watch = watch.filter(|&since| since != 0);
                     match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
-                        (None, _) if blank => {
-                            let wait = BLANK_RECHECK_FRAMES << looks.min(3);
+                        (_, _) if blank => {
+                            let wait = BLANK_RECHECK_FRAMES << looks.min(2);
                             host.texture_slot_recheck(
                                 index,
                                 write,
@@ -4140,7 +4187,7 @@ impl State {
                 if mapped < len && !has_origin {
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        host.texture_slot_later(index, write, frame, most);
+                        host.texture_slot_later(index, write, frame, most.min(16));
                         continue;
                     }
                     if !crate::texture::gpu_mapped(address as *const u8, 1) {
@@ -4155,11 +4202,14 @@ impl State {
             // uses it, and its slots then: `descriptor::make_waiting`).
             if let Some(View::Shader(object, _)) =
                 heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
             {
-                host.texture_slot_done(index, write, None);
-                continue;
+                let this = object as This;
+                if let Some(_lease) = crate::resource::retain_live_texture(this)
+                    && !crate::resource::title_fills(this)
+                {
+                    host.texture_slot_done(index, write, None);
+                    continue;
+                }
             }
             // From here on a host texture is made: not without room. The
             // slot stays due.
@@ -4247,8 +4297,21 @@ impl State {
                 view.as_ref()
                     .and_then(crate::descriptor::host::placed_texture)
             });
-            let resource = match placed.as_deref().or(view.as_ref()) {
-                Some(&View::Shader(resource, _)) => resource as This,
+            let (resource, _lease) = match placed.as_deref().or(view.as_ref()) {
+                Some(&View::Shader(resource, _)) => {
+                    let this = resource as This;
+                    let lease = if placed.is_some() {
+                        None
+                    } else {
+                        let Some(lease) = crate::resource::retain_live_texture(this) else {
+                            at_once();
+                            host.texture_slot_done(index, write, None);
+                            continue;
+                        };
+                        Some(lease)
+                    };
+                    (this, lease)
+                }
                 _ => {
                     at_once();
                     host.texture_slot_done(index, write, None);
@@ -4314,7 +4377,7 @@ impl State {
                         print,
                         0,
                         frame,
-                        watch,
+                        if blank { None } else { watch },
                     );
                     continue;
                 }
@@ -4339,7 +4402,7 @@ impl State {
                             print,
                             0,
                             frame,
-                            watch,
+                            if blank { None } else { watch },
                         );
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -4373,6 +4436,14 @@ impl State {
                 }
             }
             let late = late && ahead.is_none();
+            if !required
+                && !tabled
+                && ahead.is_none()
+                && SYNC_SPENT.load(Ordering::Relaxed) >= sync_limit
+            {
+                served = false;
+                continue;
+            }
             if let Some(view) = &view
                 && ahead.is_none()
             {
@@ -4449,7 +4520,7 @@ impl State {
             // title mapped: again in 120 frames, as before).
             let again = match partly {
                 Some(mapped) => Some((frame + 1, mapped)),
-                None => (!whole).then_some((frame + 120, 0)),
+                None => (!whole).then_some((frame + 24, 0)),
             };
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
@@ -4481,6 +4552,9 @@ impl State {
                 crate::texture::action_memory::add(6, bytes);
             }
             SPENT.fetch_add(bytes, Ordering::Relaxed);
+            if ahead.is_none() {
+                SYNC_SPENT.fetch_add(bytes, Ordering::Relaxed);
+            }
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
@@ -4505,7 +4579,7 @@ impl State {
                         print,
                         0,
                         frame,
-                        watch,
+                        if blank { None } else { watch },
                     );
                 }
                 None => host.texture_slot_done(index, write, again),
@@ -5927,6 +6001,7 @@ impl State {
         self.window = None;
         self.batch = None;
         self.bvh_clean = false;
+        self.copy_clean = false;
     }
 
     pub(crate) fn synced(&mut self, stages: u8) {
@@ -5941,6 +6016,30 @@ impl State {
         self.gpu_exec_clean = crate::waits::SHADERS;
         self.gpu_mem_clean = crate::waits::SHADERS;
         self.bvh_clean = true;
+        self.copy_clean = true;
+    }
+
+    /// Narrows a `PipelineSyncX` or buffer wait to stages actually dirty on
+    /// this command list (`(dirty_shader_stages, copy_dirty)`). Returns `None`
+    /// when no shader, raw-address write, or copy has occurred since the last
+    /// full sync.
+    pub(crate) fn filter_sync(&mut self) -> Option<(u8, bool)> {
+        let dirty = (!self.gpu_mem_clean | !self.gpu_exec_clean) & crate::waits::SHADERS;
+        let copy_dirty = !self.copy_clean;
+        if dirty == 0 && !copy_dirty && self.bvh_clean {
+            return None;
+        }
+        let need = if dirty == 0 && !copy_dirty {
+            crate::waits::COMPUTE
+        } else {
+            dirty
+        };
+        self.synced(need);
+        self.gpu_exec_clean |= need;
+        self.gpu_mem_clean |= need;
+        self.bvh_clean = true;
+        self.copy_clean = true;
+        Some((need, copy_dirty))
     }
 
     /// Narrows a precise enhanced barrier `asked` to stages actually dirty on
@@ -6534,6 +6633,14 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
+            let _lease = if placed.is_some() {
+                None
+            } else {
+                let Some(lease) = crate::resource::retain_live_texture(*resource as This) else {
+                    return;
+                };
+                Some(lease)
+            };
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
@@ -6801,6 +6908,27 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// Opt-in per-frame texture staging byte cap (`VICTORY_TEXTURE_FRAME_MB`,
+/// `4`..=`512` MiB). Keeps fast driving streaming bursts spread smoothly
+/// across frames instead of uploading 65–92 MiB synchronously in one frame.
+fn parse_texture_frame_bytes(spec: &str) -> Option<u64> {
+    spec.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&mb| (4..=512).contains(&mb))
+        .map(|mb| mb << 20)
+}
+
+fn texture_frame_budget_override() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_FRAME_MB")
+            .ok()
+            .as_deref()
+            .and_then(parse_texture_frame_bytes)
+    })
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -6816,7 +6944,19 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{parse_texture_frame_bytes, staging_budget_per_frame};
+
+    #[test]
+    fn texture_frame_override_parses_mib_bounds() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(parse_texture_frame_bytes("16"), Some(16 * MIB));
+        assert_eq!(parse_texture_frame_bytes(" 4 "), Some(4 * MIB));
+        assert_eq!(parse_texture_frame_bytes("512"), Some(512 * MIB));
+        assert_eq!(parse_texture_frame_bytes("0"), None);
+        assert_eq!(parse_texture_frame_bytes("3"), None);
+        assert_eq!(parse_texture_frame_bytes("1024"), None);
+        assert_eq!(parse_texture_frame_bytes("off"), None);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
@@ -6833,6 +6973,26 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    #[test]
+    fn filter_sync_tracks_dirty_stages_and_copies() {
+        let mut s = super::State::default();
+        // Fresh list is conservatively dirty on all shader stages and copy.
+        assert_eq!(s.filter_sync(), Some((crate::waits::SHADERS, true)));
+        // Back-to-back sync with no intervening work is skipped.
+        assert_eq!(s.filter_sync(), None);
+        // Compute dispatch dirties only COMPUTE, not DRAWS or copy.
+        s.gpu_ran(crate::waits::COMPUTE);
+        s.bvh_clean = false;
+        assert_eq!(s.filter_sync(), Some((crate::waits::COMPUTE, false)));
+        assert!(s.bvh_clean);
+        assert_eq!(s.filter_sync(), None);
+        // Buffer copy dirties copy & bvh_clean without dirtying shader stages.
+        s.copied();
+        assert_eq!(s.filter_sync(), Some((0, true)));
+        assert!(s.bvh_clean);
+        assert_eq!(s.filter_sync(), None);
     }
 }
 

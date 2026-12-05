@@ -248,6 +248,7 @@ pub fn run(
     // `VICTORY_FSR_HOST=1` serves FidelityFX on the host instead;
     // `VICTORY_UPSCALER` always wins over this default.
     if matches!(console, Console::SeriesS)
+        && !victory_hle::modules::fidelityfx::serving()
         && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim().is_empty())
     {
         // SAFETY: no title code has run yet.
@@ -431,6 +432,10 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::memory_budget::apply_asked(image.base(), size) };
+        // The title's 16-bit range allocator: serialize +0xbc0380 and reject
+        // 0xffff in is_free_node (+0xad52e2).
+        // SAFETY: as above.
+        unsafe { victory_loader::range_allocator::apply(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

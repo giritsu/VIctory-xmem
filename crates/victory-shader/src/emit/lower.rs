@@ -162,6 +162,14 @@ struct LowerIndex {
     def_site: HashMap<Value, (usize, usize)>,
     /// Precomputed first resource use `(use_site, first)` per scalar load `Site`.
     load_use: HashMap<Site, (Site, u8)>,
+    /// Immediate dominator per IR block (`usize::MAX` if unreachable).
+    idom: Vec<usize>,
+    /// Reverse-postorder index per IR block (`usize::MAX` if unreachable).
+    rpo_idx: Vec<usize>,
+    /// Preferred IR block to emit a fixed-table descriptor handle: lowest
+    /// common dominator of all uses of `(load, first)`, hoisted outside any
+    /// enclosing natural loop.
+    fixed_home: HashMap<(Site, u8), usize>,
     /// Scalar load sites feeding any `Role::Sampler` descriptor.
     sampler_loads: HashSet<Site>,
     /// Whole-wave sections by block and start index.
@@ -231,6 +239,94 @@ impl LowerIndex {
         for (load, u) in smem_load_use {
             load_use.entry(load).or_insert(u);
         }
+        // Compute immediate dominators and natural-loop membership so fixed
+        // descriptor handles are placed at the lowest common dominator of
+        // their uses, hoisted just outside any enclosing natural loop,
+        // instead of unconditionally into BB0 (where unused branches pay for
+        // their loads and SGPR pressure explodes across the whole program).
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut rpo_idx = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            rpo_idx[b] = n;
+        }
+        let idom = crate::ir::idoms(&p.blocks, &order, &rpo_idx);
+        let dom = |a: usize, mut b: usize| -> bool {
+            if a == usize::MAX
+                || b == usize::MAX
+                || rpo_idx[a] == usize::MAX
+                || rpo_idx[b] == usize::MAX
+            {
+                return false;
+            }
+            while rpo_idx[b] > rpo_idx[a] {
+                let d = idom[b];
+                if d == b || d == usize::MAX {
+                    return false;
+                }
+                b = d;
+            }
+            a == b
+        };
+        let mut in_loop = vec![false; p.blocks.len()];
+        let mut stack = Vec::new();
+        for &u in &order {
+            let succs: [Option<usize>; 2] = match p.blocks[u].exit {
+                crate::ir::Exit::Jump(t) => [Some(t), None],
+                crate::ir::Exit::Branch { taken, not_taken } => [Some(taken), Some(not_taken)],
+                _ => [None, None],
+            };
+            for h in succs.into_iter().flatten() {
+                if dom(h, u) {
+                    in_loop[h] = true;
+                    if u != h && !in_loop[u] {
+                        in_loop[u] = true;
+                        stack.push(u);
+                    }
+                    while let Some(cur) = stack.pop() {
+                        for &pred in &p.blocks[cur].preds {
+                            if rpo_idx[pred] != usize::MAX && pred != h && !in_loop[pred] {
+                                in_loop[pred] = true;
+                                stack.push(pred);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let intersect = |mut a: usize, mut b: usize| -> usize {
+            while a != b {
+                while rpo_idx[a] > rpo_idx[b] {
+                    a = idom[a];
+                }
+                while rpo_idx[b] > rpo_idx[a] {
+                    b = idom[b];
+                }
+            }
+            a
+        };
+        let mut fixed_home: HashMap<(Site, u8), usize> = HashMap::new();
+        for d in &x.res.descriptors {
+            if d.role != Role::Resource || rpo_idx[d.site.0] == usize::MAX {
+                continue;
+            }
+            for l in d.source.leaves() {
+                if let Source::Loaded { load, first } = *l {
+                    fixed_home
+                        .entry((load, first))
+                        .and_modify(|h| *h = intersect(*h, d.site.0))
+                        .or_insert(d.site.0);
+                }
+            }
+        }
+        for home in fixed_home.values_mut() {
+            while *home != 0 && in_loop[*home] {
+                let d = idom[*home];
+                if d == *home || d == usize::MAX {
+                    break;
+                }
+                *home = d;
+            }
+        }
         let mut sections: HashMap<usize, HashMap<usize, super::wave::Section>> = HashMap::new();
         let mut section_out: HashSet<Value> = HashSet::new();
         let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
@@ -269,6 +365,9 @@ impl LowerIndex {
             inst_uses,
             def_site,
             load_use,
+            idom,
+            rpo_idx,
+            fixed_home,
             sampler_loads,
             sections,
             section_out,
@@ -623,6 +722,7 @@ struct Lower<'a> {
     records_view: Option<V>,
     records_table: Option<V>,
     records_places: Option<V>,
+    records_copy: Option<[V; 4]>,
     record_slots: HashMap<(usize, V), V>,
     /// Slots found at places hashed from the key, and at places the record
     /// carries ([`Self::record_slot`]).
@@ -2065,7 +2165,7 @@ pub fn host_settings() -> [u32; 5] {
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_bvh()),
+        u32::from(host_bvh()) | u32::from(super::shader::records_copy()) << 1,
     ]
 }
 
@@ -2684,6 +2784,7 @@ impl<'a> Lower<'a> {
             records_view: None,
             records_table: None,
             records_places: None,
+            records_copy: None,
             record_slots: HashMap::new(),
             #[cfg(test)]
             record_places_hashed: 0,
@@ -4770,7 +4871,7 @@ impl<'a> Lower<'a> {
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
-        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 4));
+        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 8));
         let entry = self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -6091,15 +6192,22 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, zeros, signed, r)
     }
 
+    /// `a * b + c` with one rounding, as the console's fused instruction
+    /// gives it. Marked precise: without it this driver computes the product
+    /// rounded and then the sum (`Module::mark_precise`; on the card
+    /// `v_mad_legacy_f32` gave 0 where the fused result is 0xa8800000, the
+    /// test `legacy_multiply_adds_fuse_their_product_and_flush_their_sources`).
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
-        self.s.op(
+        let r = self.s.op(
             self.cur,
             "tertiary.f32",
             Attr::ReadNone,
             self.s.t.f32,
             46,
             &[a, b, c],
-        )
+        );
+        self.s.m.mark_precise(r);
+        r
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
@@ -12114,6 +12222,35 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
+    /// Preferred DXIL block to emit a fixed-table descriptor handle: the
+    /// lowest common dominator of all its uses (hoisted outside any enclosing
+    /// natural loop), falling back to the entry block if that block does not
+    /// dominate `self.cur_ir`.
+    fn fixed_target(&self, load: Site, first: u8) -> usize {
+        let entry = self.s.entry;
+        let Some(&home) = self.idx.fixed_home.get(&(load, first)) else {
+            return entry;
+        };
+        if home == 0
+            || self.idx.rpo_idx[home] == usize::MAX
+            || self.idx.rpo_idx[self.cur_ir] == usize::MAX
+        {
+            return entry;
+        }
+        let mut b = self.cur_ir;
+        while self.idx.rpo_idx[b] > self.idx.rpo_idx[home] {
+            let d = self.idx.idom[b];
+            if d == b || d == usize::MAX {
+                return entry;
+            }
+            b = d;
+        }
+        if b != home {
+            return entry;
+        }
+        self.block[home].unwrap_or(entry)
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -12124,21 +12261,20 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                let entry = self.s.entry;
-                if super::shader::records() != 0
-                    && !sampler
-                    && let Some(&h) = self.handles.get(&(entry, *load, *first, sampler, props))
-                {
-                    return Ok(h);
-                }
-                if let Some(locator) = self.fixed_locator(*load, *first, sampler) {
-                    let here = std::mem::replace(&mut self.cur, entry);
-                    let h = self.view_handle(src, locator, sampler, false, props);
-                    self.cur = here;
-                    let h = h?;
-                    self.handles
-                        .insert((entry, *load, *first, sampler, props), h);
-                    return Ok(h);
+                if super::shader::records() != 0 && !sampler {
+                    let target = self.fixed_target(*load, *first);
+                    if let Some(&h) = self.handles.get(&(target, *load, *first, sampler, props)) {
+                        return Ok(h);
+                    }
+                    if let Some(locator) = self.fixed_locator(*load, *first, sampler, target) {
+                        let here = std::mem::replace(&mut self.cur, target);
+                        let h = self.view_handle(src, locator, sampler, false, props);
+                        self.cur = here;
+                        let h = h?;
+                        self.handles
+                            .insert((target, *load, *first, sampler, props), h);
+                        return Ok(h);
+                    }
                 }
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
@@ -12260,7 +12396,7 @@ impl<'a> Lower<'a> {
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
-    fn fixed_locator(&mut self, load: Site, first: u8, sampler: bool) -> Option<V> {
+    fn fixed_locator(&mut self, load: Site, first: u8, sampler: bool, target: usize) -> Option<V> {
         if super::shader::records() == 0 || sampler || self.x.res.waterfall.loads.contains(&load) {
             return None;
         }
@@ -12285,11 +12421,10 @@ impl<'a> Lower<'a> {
         let Val::I32(base) = self.user(a.param, 0) else {
             return None;
         };
-        let entry = self.s.entry;
         let k = self.s.m.i32(a.offset.wrapping_add(4 * u32::from(first)));
-        let at = self.s.m.bin(entry, Bin::Add, base, k);
+        let at = self.s.m.bin(target, Bin::Add, base, k);
         let whole = self.s.m.i32(!31);
-        Some(self.s.m.bin(entry, Bin::And, at, whole))
+        Some(self.s.m.bin(target, Bin::And, at, whole))
     }
 
     fn view_handle(
@@ -12324,9 +12459,13 @@ impl<'a> Lower<'a> {
 
     fn raw_words(&mut self, h: V, at: V) -> [V; 4] {
         let c = self.cur;
+        // Every caller passes a 16-byte-aligned byte offset: 32-byte record
+        // slots (and +16 range tails), 16-byte table rows, and 16-byte place
+        // entries. Declaring 16-byte alignment lets NIR/ACO emit vector
+        // s_buffer_load_dwordx4 / x8 instead of four scalar dword loads.
         let (u, al, mask) = (
             self.s.m.undef(self.s.t.i32),
-            self.s.m.i32(4),
+            self.s.m.i32(16),
             self.s.m.i8(15),
         );
         let r = self.s.op(
@@ -12350,9 +12489,52 @@ impl<'a> Lower<'a> {
             return words;
         }
         let h = self.records_handle();
-        let words = self.raw_words(h, locator);
+        let at = self.record_at(locator);
+        let words = self.raw_words(h, at);
         self.record_loads.insert(key, words);
         words
+    }
+
+    /// Where the record at `locator` is read, every word of its 32-byte
+    /// slot: the words that name the view and the places or the range it
+    /// carries after them. The host's copy holds whole slots
+    /// (`records::round`), so what a record carries is read where its own
+    /// words are, and title memory's table pages need not be shown for it.
+    fn record_at(&mut self, locator: V) -> V {
+        if super::shader::records_copy() {
+            self.records_copied(locator)
+        } else {
+            locator
+        }
+    }
+
+    /// Where the record at `locator` is read: in the host's copy of the
+    /// title's view heap on the card if it holds one of that heap
+    /// ([`super::shader::RECORDS_COPY_ROW`]: the heap's first locator, its
+    /// bytes, the copy's first locator), else in title memory.
+    fn records_copied(&mut self, locator: V) -> V {
+        let [from, bytes, to, _] = match self.records_copy {
+            Some(words) => words,
+            None => {
+                // Once, in the entry block: the same row for every lane.
+                let table = self.records_table_handle();
+                let here = std::mem::replace(&mut self.cur, self.s.entry);
+                let row = self.s.m.i32(super::shader::RECORDS_COPY_ROW * 16);
+                let words = self.raw_words(table, row);
+                self.cur = here;
+                self.records_copy = Some(words);
+                words
+            }
+        };
+        let c = self.cur;
+        let within = self.s.m.bin(c, Bin::Sub, locator, from);
+        let held = self.s.m.cmp(c, pred::IULT, within, bytes);
+        let copied = self.s.m.bin(c, Bin::Add, within, to);
+        let at = self.s.m.select(c, held, copied, locator);
+        // `locator`, `from` and `to` are 32-byte-aligned slot addresses; keep
+        // that alignment visible to NIR/ACO across the runtime `select`.
+        let whole = self.s.m.i32(!31);
+        self.s.m.bin(c, Bin::And, at, whole)
     }
 
     fn records_table_handle(&mut self) -> V {
@@ -12461,7 +12643,8 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let at = k(self, RECORD_RANGE_AT);
-        let at = self.s.m.bin(c, Bin::Add, locator, at);
+        let from = self.record_at(locator);
+        let at = self.s.m.bin(c, Bin::Add, from, at);
         let [start, carried_len, held_first, held_second] = self.raw_words(h, at);
         // A constant buffer view (kind 1): the address and the size code
         // its record names (`constant_words` on the host).
@@ -12602,14 +12785,15 @@ impl<'a> Lower<'a> {
     /// 16 bytes (a record no host wrote finds no slot there).
     fn carried_places(&mut self, locator: V) -> [V; 2] {
         use super::shader::{RECORD_PLACES, RECORD_PLACES_AT};
-        let c = self.cur;
         let h = self.records_handle();
+        let from = self.record_at(locator);
+        let c = self.cur;
         let k = self.s.m.i32(RECORD_PLACES_AT);
-        let at = self.s.m.bin(c, Bin::Add, locator, k);
+        let at = self.s.m.bin(c, Bin::Add, from, k);
         let (u, mask, al) = (
             self.s.m.undef(self.s.t.i32),
             self.s.m.i8(3),
-            self.s.m.i32(4),
+            self.s.m.i32(8),
         );
         let r = self.s.op(
             c,
@@ -20907,7 +21091,9 @@ mod tests {
     /// at `2`.
     #[test]
     fn a_typed_buffer_carries_its_places_only_when_asked() {
-        use super::super::shader::{CARRY_PLACES_HERE, RECORDS_CHUNKS, RECORDS_HERE};
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_CHUNKS, RECORDS_HERE,
+        };
         const WORDS: &[u32] = &[
             0xBE820300, // s_mov_b32 s2, s0
             0xBE830380, // s_mov_b32 s3, 0
@@ -20921,11 +21107,13 @@ mod tests {
         let lowered = |level: u32| {
             RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
             CARRY_PLACES_HERE.set(Some(level));
+            CARRY_RANGES_HERE.set(Some(false));
             let (layout, mut used) = texture_and_uav_tables();
             used[0].dwords = 4;
             let l = lower_wave(WORDS, layout, used, false);
             RECORDS_HERE.set(None);
             CARRY_PLACES_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
             l.expect("translates")
         };
         assert_eq!(lowered(0).record_places, (1, 0));

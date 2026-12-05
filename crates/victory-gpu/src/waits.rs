@@ -233,6 +233,77 @@ pub(crate) fn barrier(stages_before: u8, asked: Asked) -> D3D12_GLOBAL_BARRIER {
     }
 }
 
+/// Builds a scoped Enhanced Global Barrier for `PipelineSyncX` / buffer waits:
+/// flushes only the stages actually dirty on this command list (and `COPY` only
+/// if a copy happened since the last flush) to `ALL_SHADING | COPY` with full
+/// shader/scalar-constant/vertex/copy visibility (`UAV | SRV | CBV | VB |
+/// COPY_SOURCE`) so RDNA3 vector (`V$`), scalar (`K$`), and L2 caches are all
+/// coherent without triggering `EXECUTE_INDIRECT` (`PFP_SYNC_ME`) stalls.
+#[cfg(windows)]
+pub(crate) fn shader_sync(stages_before: u8, copy: bool) -> D3D12_GLOBAL_BARRIER {
+    let mut before = 0;
+    let mut access_before = 0;
+    if stages_before & COMPUTE != 0 {
+        before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+        access_before |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+    }
+    if stages_before & DRAWS != 0 {
+        before |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
+        access_before |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+    }
+    if copy {
+        before |= D3D12_BARRIER_SYNC_COPY.0;
+        access_before |= D3D12_BARRIER_ACCESS_COPY_DEST.0;
+    }
+    if before == 0 {
+        before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+        access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+    }
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(before),
+        SyncAfter: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS(access_before),
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+        ),
+    }
+}
+
+/// Builds an Enhanced Global Barrier flushing BVH builder / raw-address compute
+/// writes (and pending copies if `copy` is set) before hardware
+/// `image_bvh64_intersect_ray` reads raw title memory — without stalling
+/// graphics pipelines when the consumer is compute (`compute == true`).
+#[cfg(windows)]
+pub(crate) fn bvh_sync(compute: bool, copy: bool) -> D3D12_GLOBAL_BARRIER {
+    let mut before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+    let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+    if copy {
+        before |= D3D12_BARRIER_SYNC_COPY.0;
+        access_before |= D3D12_BARRIER_ACCESS_COPY_DEST.0;
+    }
+    let after = if compute {
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+    } else {
+        D3D12_BARRIER_SYNC_ALL_SHADING
+    };
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(before),
+        SyncAfter: after,
+        AccessBefore: D3D12_BARRIER_ACCESS(access_before),
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0,
+        ),
+    }
+}
+
 #[cfg(windows)]
 pub(crate) const CLAMPED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
     SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,

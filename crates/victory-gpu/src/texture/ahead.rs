@@ -32,9 +32,9 @@ pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
-const MOST: u64 = 96 << 20;
+const MOST: u64 = 192 << 20;
 /// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+const BATCH: (u64, usize) = (8 << 20, 32);
 
 /// An upload on its way.
 pub(crate) struct Job {
@@ -124,10 +124,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
-        s.first == s.level0
-            && !s.uploaded.load(Relaxed)
-            && s.once.load(Relaxed)
-            && (!crate::um::touches_card(s.memory as usize, s.read))
+        s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
@@ -204,7 +201,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            for n in 0..4 {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))

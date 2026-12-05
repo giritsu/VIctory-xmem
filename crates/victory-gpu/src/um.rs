@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
@@ -12,7 +12,6 @@ use crate::inplace::Placed;
 mod cpu_reservation;
 pub mod lazy;
 pub(crate) mod residency;
-pub use residency::window_on_card;
 pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
 
 const K64: usize = 64 << 10;
@@ -247,6 +246,53 @@ unsafe impl Sync for Um {}
 
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
+/// CPU windows `[start, end)` of non-paged contiguous VRAM pools so
+/// [`window_on_card`] sees them even though `residency` only tracks paged pools.
+static STATIC_CARD_WINDOWS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// VRAM headroom kept free for dynamic paged pools before static write-combined
+/// pools are pinned as contiguous non-paged VRAM (2 MiB huge pages).
+const STATIC_CARD_HEADROOM: u64 = 2 << 30;
+
+fn static_vram_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STATIC_VRAM").is_none_or(|v| v != "0"))
+}
+
+fn static_window_add(window: usize, bytes: usize) {
+    if window == 0 || bytes == 0 {
+        return;
+    }
+    STATIC_CARD_WINDOWS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((window, window.saturating_add(bytes)));
+}
+
+fn static_window_remove(window: usize) {
+    if window == 0 {
+        return;
+    }
+    STATIC_CARD_WINDOWS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(start, _)| start != window);
+}
+
+fn static_window_on_card(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    STATIC_CARD_WINDOWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(start, stop)| at < stop && end > start)
+}
+
+/// Whether any page in `[at, at + len)` of a pool window currently resides on
+/// the card (either in a static contiguous VRAM pool or in a paged pool).
+pub fn window_on_card(at: usize, len: usize) -> bool {
+    static_window_on_card(at, len) || residency::window_on_card(at, len)
+}
 
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
@@ -453,14 +499,25 @@ pub(crate) fn mirror_wanted() {
 }
 
 pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const REACH: usize = 0xE000_0000;
-    get()?;
-    let (lowest, highest) = if card {
-        (REACH, SPACE.1)
+    if card {
+        own_in(bytes, true, (REACH, SPACE.1))
     } else {
-        (SPACE.0, REACH)
-    };
+        own_in(bytes, false, (SPACE.0, REACH))
+    }
+}
+
+/// [`own`] on the card, where records' 32-bit locators reach it through the
+/// first mirror (`victory_shader::emit::RECORDS_SPACE` and up, the first
+/// mirror's stride).
+pub(crate) fn own_records_reach(bytes: usize) -> Option<usize> {
+    own_in(bytes, true, (SPACE.0, SPACE.0 + STRIDE))
+}
+
+/// [`own`] between `lowest` and `highest`.
+fn own_in(bytes: usize, card: bool, (lowest, highest): (usize, usize)) -> Option<usize> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    get()?;
     let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: (highest - 1) as *mut c_void,
@@ -904,9 +961,22 @@ impl Um {
         } else {
             if pool.vram {
                 LIVE_VRAM.fetch_sub(pool.bytes, Ordering::Relaxed);
+                static_window_remove(pool.window);
             }
             unsafe { (self.free)(self.device, pool.memory, std::ptr::null()) };
         }
+    }
+
+    fn static_card_room(&self, bytes: u64) -> bool {
+        let Some((_, room)) = self.vram else {
+            return false;
+        };
+        let headroom = STATIC_CARD_HEADROOM.min(room / 4);
+        LIVE_VRAM
+            .load(Ordering::Relaxed)
+            .saturating_add(bytes)
+            .saturating_add(headroom)
+            <= room
     }
 
     fn card_room(&self, bytes: u64) -> bool {
@@ -1145,13 +1215,25 @@ pub fn require() {
 
 pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
     let um = get()?;
-    let paged = paged && um.paging();
-    let (memory, window, vram) = if paged {
+    let static_card = combined && paged && static_vram_on() && um.static_card_room(bytes);
+    let (memory, window, vram, paged) = if static_card
+        && let Some((memory, window)) = um.card_memory(bytes)
+    {
+        tracing::info!(
+            mb = bytes >> 20,
+            "unified memory: write-combined pool backed by contiguous VRAM (2 MiB pages)"
+        );
+        (memory, window, true, false)
+    } else if paged && um.paging() {
         let (window, card) = um.paged_memory(bytes, combined)?;
-        (0, window, card)
+        (0, window, card, true)
     } else {
-        um.memory(bytes, combined)?
+        let (memory, window, vram) = um.memory(bytes, combined)?;
+        (memory, window, vram, false)
     };
+    if vram && !paged {
+        static_window_add(window, bytes as usize);
+    }
     let mut state = um.state();
     let id = state
         .pools
@@ -1197,7 +1279,54 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     }
     let bytes = pool.bytes;
     if pool.paged {
+        if !pool.card && static_vram_on() && um.static_card_room(bytes) {
+            drop(state);
+            if let Some((memory, window)) = um.card_memory(bytes) {
+                let mut state = um.state();
+                let Some(pool) = state
+                    .pools
+                    .get_mut(id as usize)
+                    .and_then(Option::as_mut)
+                    .filter(|pool| pool.paged && !pool.card && !pool.dead && pool.views == 0)
+                else {
+                    drop(state);
+                    LIVE_VRAM.fetch_sub(bytes, Ordering::Relaxed);
+                    unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+                    return None;
+                };
+                let old = std::mem::replace(&mut pool.window, window);
+                pool.memory = memory;
+                pool.paged = false;
+                pool.card = false;
+                pool.vram = true;
+                drop(state);
+                STATS[0].fetch_sub(bytes, Ordering::Relaxed);
+                STATS[1].fetch_add(bytes, Ordering::Relaxed);
+                let closed = lazy::pool_closing(id as usize);
+                residency::closed(id as usize);
+                um.paged_gone(old);
+                drop(closed);
+                static_window_add(window, bytes as usize);
+                lazy::pool_opened(id as usize, window, bytes);
+                tracing::info!(
+                    id,
+                    mb = bytes >> 20,
+                    "unified memory: a pool of physical pages starts on the card as contiguous VRAM (2 MiB pages), the title maps it write-combined"
+                );
+                return Some(window);
+            }
+            state = um.state();
+            if !state
+                .pools
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|pool| pool.paged && !pool.card && !pool.dead && pool.views == 0)
+            {
+                return None;
+            }
+        }
         residency::combined(id as usize);
+        let pool = state.pools.get_mut(id as usize)?.as_mut()?;
         if pool.card || !um.card_room(bytes) {
             return None;
         }
@@ -1237,6 +1366,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     }
     let (memory, window) = um.card_memory(bytes)?;
     let old = std::mem::replace(&mut pool.memory, memory);
+    pool.window = window;
     pool.vram = true;
     drop(state);
     STATS[0].fetch_sub(bytes, Ordering::Relaxed);
@@ -1244,6 +1374,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     let closed = lazy::pool_closing(id as usize);
     unsafe { (um.free)(um.device, old, std::ptr::null()) };
     drop(closed);
+    static_window_add(window, bytes as usize);
     lazy::pool_opened(id as usize, window, bytes);
     tracing::info!(
         id,

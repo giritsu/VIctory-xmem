@@ -225,7 +225,7 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// their preludes and buffers, 12 % of the submitting thread in the opening,
 /// profile cpu-1), and the most upload memory they may keep between them.
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+const IDLE_MOST: (usize, u64) = (1024, 384 << 20);
 
 #[cfg(windows)]
 pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 =
@@ -830,13 +830,20 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for dirty shader/copy writes before it.
         let mut full_uav = false;
+        let mut enhanced_sync: Option<(u8, bool)> = None;
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
-            full_uav = true;
+            if list.list.precise().is_some() {
+                with_state(this, |_, state| {
+                    enhanced_sync = state.filter_sync();
+                });
+            } else {
+                host.push(UAV_BARRIER);
+                full_uav = true;
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         } else if host.iter().any(|b| b.kind == 2 && b.first.is_null()) {
@@ -858,6 +865,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.barriers(host) };
+        }
+        if let Some((need, copy)) = enhanced_sync
+            && let Some(precise) = list.list.precise()
+        {
+            // SAFETY: an open list with Enhanced Barriers support.
+            unsafe { crate::waits::record(precise, &crate::waits::shader_sync(need, copy)) };
         }
     }
     0
@@ -1746,12 +1759,25 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            with_state(this, |_, state| state.synced_all());
-            // SAFETY: the same layout; no resource named.
-            let barrier =
-                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.barriers(&[barrier]) };
+            if let Some(precise) = list.list.precise() {
+                let mut sync_need = None;
+                with_state(this, |_, state| {
+                    sync_need = state.filter_sync();
+                });
+                if let Some((need, copy)) = sync_need {
+                    // SAFETY: an open list with Enhanced Barriers support.
+                    unsafe {
+                        crate::waits::record(precise, &crate::waits::shader_sync(need, copy));
+                    }
+                }
+            } else {
+                with_state(this, |_, state| state.synced_all());
+                // SAFETY: the same layout; no resource named.
+                let barrier =
+                    unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.barriers(&[barrier]) };
+            }
         }
     }
     let _ = (this, flags, control, address, size);

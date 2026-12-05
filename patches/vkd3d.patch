@@ -1,8 +1,30 @@
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index 08b9e26..9b25f15 100644
+index 08b9e26..2d05ef8 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -6256,13 +6256,17 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
+@@ -116,6 +116,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
+     VK_EXTENSION(EXT_DEVICE_GENERATED_COMMANDS, EXT_device_generated_commands),
+     VK_EXTENSION(EXT_IMAGE_VIEW_MIN_LOD, EXT_image_view_min_lod),
+     VK_EXTENSION(EXT_ROBUSTNESS_2, EXT_robustness2),
++    VK_EXTENSION(EXT_PIPELINE_ROBUSTNESS, EXT_pipeline_robustness),
+     VK_EXTENSION(EXT_SHADER_STENCIL_EXPORT, EXT_shader_stencil_export),
+     VK_EXTENSION(EXT_TRANSFORM_FEEDBACK, EXT_transform_feedback),
+     VK_EXTENSION(EXT_VERTEX_ATTRIBUTE_DIVISOR, EXT_vertex_attribute_divisor),
+@@ -1300,6 +1301,13 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
+         vk_prepend_struct(&info->properties2, &info->robustness2_properties);
+     }
+ 
++    if (vulkan_info->EXT_pipeline_robustness)
++    {
++        info->pipeline_robustness_features.sType =
++                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT;
++        vk_prepend_struct(&info->features2, &info->pipeline_robustness_features);
++    }
++
+     if (vulkan_info->EXT_transform_feedback)
+     {
+         info->xfb_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
+@@ -6256,13 +6264,17 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
           * there is a misalignment.
           * It is also faster since the subtract is folded in to the constant address offsets. */
  
@@ -22,7 +44,7 @@ index 08b9e26..9b25f15 100644
              }
              else
              {
-@@ -6271,7 +6275,7 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
+@@ -6271,7 +6283,7 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
                   * This path is basically never taken. */
                  vkd3d_memcpy_aligned_64_cached(
                          (void *)(dst_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK),
@@ -31,7 +53,7 @@ index 08b9e26..9b25f15 100644
              }
          }
          else
-@@ -6279,9 +6283,7 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
+@@ -6279,9 +6291,7 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
              if (VKD3D_EXPECT_TRUE(!(dst_descriptor_range_offset.ptr & VKD3D_RESOURCE_EMBEDDED_CACHED_MASK)))
              {
                  vkd3d_memcpy_aligned_non_temporal(
@@ -42,7 +64,7 @@ index 08b9e26..9b25f15 100644
              }
              else
              {
-@@ -6290,8 +6292,7 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
+@@ -6290,8 +6300,7 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_
                   * This path is basically never taken. */
                  vkd3d_memcpy_aligned_cached(
                          (void *)(dst_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK),
@@ -52,7 +74,7 @@ index 08b9e26..9b25f15 100644
              }
          }
      }
-@@ -9225,9 +9226,7 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+@@ -9225,9 +9234,7 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
      switch (heap_type)
      {
          case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
@@ -63,3 +85,199 @@ index 08b9e26..9b25f15 100644
              {
                  VkDeviceSize useable_size =
                      device->device_info.descriptor_heap_properties.maxResourceHeapSize -
+@@ -10323,6 +10330,21 @@ static void vkd3d_init_shader_extensions(struct d3d12_device *device)
+     }
+ }
+ 
++static bool vkd3d_ssbo_vectorize_enabled(const struct d3d12_device *device)
++{
++    char env[16];
++
++    if (!device->vk_info.EXT_pipeline_robustness ||
++            !device->device_info.pipeline_robustness_features.pipelineRobustness)
++        return false;
++
++    if (vkd3d_get_env_var("VICTORY_SSBO_VECTORIZE", env, sizeof(env)) &&
++            env[0] == '0' && env[1] == '\0')
++        return false;
++
++    return true;
++}
++
+ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
+ {
+     /* This key needs to hold all state which could potentially affect shader compilation.
+@@ -10413,6 +10435,9 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
+         key = hash_fnv1_iterate_string(key, env);
+     }
+ 
++    if (device->ssbo_vectorize)
++        key = hash_fnv1_iterate_u32(key, 0x56454331u);
++
+     device->shader_interface_key = key;
+ }
+ 
+@@ -10729,6 +10754,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+     d3d12_device_caps_init(device);
+ 
+     vkd3d_init_shader_extensions(device);
++    device->ssbo_vectorize = vkd3d_ssbo_vectorize_enabled(device);
++    if (device->ssbo_vectorize)
++        INFO("Using VK_EXT_pipeline_robustness to vectorize SSBO/UBO loads (VICTORY_SSBO_VECTORIZE=0 to disable).\n");
+     vkd3d_compute_shader_interface_key(device);
+ 
+     /* Make sure all extensions and shader interface keys are computed. */
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 8a552e2..c254769 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -3483,6 +3483,16 @@ static void vkd3d_report_pipeline_creation_feedback_results(const VkPipelineCrea
+     }
+ }
+ 
++static void vkd3d_init_pipeline_robustness(VkPipelineRobustnessCreateInfoEXT *info)
++{
++    memset(info, 0, sizeof(*info));
++    info->sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT;
++    info->storageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
++    info->uniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
++    info->vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
++    info->images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
++}
++
+ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+         struct d3d12_device *device,
+         const D3D12_SHADER_BYTECODE *code)
+@@ -3490,6 +3500,7 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size_info;
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     VkPipelineCreationFeedbackCreateInfo feedback_info;
++    VkPipelineRobustnessCreateInfoEXT robustness_info;
+     struct vkd3d_shader_code_debug *spirv_code_debug;
+     struct vkd3d_queue_timeline_trace_cookie cookie;
+     VkPipelineCreationFeedbackEXT feedbacks[1];
+@@ -3578,6 +3589,12 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+     if (flags2.flags)
+         vk_prepend_struct(&pipeline_info, &flags2);
+ 
++    if (device->ssbo_vectorize)
++    {
++        vkd3d_init_pipeline_robustness(&robustness_info);
++        vk_prepend_struct(&pipeline_info, &robustness_info);
++    }
++
+     vr = VK_CALL(vkCreateComputePipelines(device->vk_device,
+             vk_cache, 1, &pipeline_info, NULL, &state->compute.vk_pipeline));
+ 
+@@ -4503,6 +4520,7 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
+     VkGraphicsPipelineLibraryCreateInfoEXT library_create_info;
+     struct vkd3d_vertex_input_pipeline_desc desc_copy = *desc;
+     VkGraphicsPipelineCreateInfo create_info;
++    VkPipelineRobustnessCreateInfoEXT robustness_info;
+     VkPipelineCreateFlags2CreateInfo flags2;
+     VkPipeline vk_pipeline;
+     VkResult vr;
+@@ -4532,6 +4550,12 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
+     else if (d3d12_device_uses_descriptor_buffers(device))
+         flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++    if (device->ssbo_vectorize)
++    {
++        vkd3d_init_pipeline_robustness(&robustness_info);
++        vk_prepend_struct(&create_info, &robustness_info);
++    }
++
+     if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device,
+             VK_NULL_HANDLE, 1, &create_info, NULL, &vk_pipeline))))
+     {
+@@ -4661,6 +4685,7 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
+     struct vkd3d_fragment_output_pipeline_desc desc_copy = *desc;
+     VkGraphicsPipelineLibraryCreateInfoEXT library_create_info;
+     VkGraphicsPipelineCreateInfo create_info;
++    VkPipelineRobustnessCreateInfoEXT robustness_info;
+     VkPipelineCreateFlags2CreateInfo flags2;
+     VkPipeline vk_pipeline;
+     VkResult vr;
+@@ -4691,6 +4716,12 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
+     else if (d3d12_device_uses_descriptor_buffers(device))
+         flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++    if (device->ssbo_vectorize)
++    {
++        vkd3d_init_pipeline_robustness(&robustness_info);
++        vk_prepend_struct(&create_info, &robustness_info);
++    }
++
+     if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device,
+             VK_NULL_HANDLE, 1, &create_info, NULL, &vk_pipeline))))
+     {
+@@ -6697,6 +6728,7 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
+     struct vkd3d_queue_timeline_trace_cookie cookie;
+     VkPipelineLibraryCreateInfoKHR library_info;
+     VkGraphicsPipelineCreateInfo create_info;
++    VkPipelineRobustnessCreateInfoEXT robustness_info;
+     VkPipelineCreateFlags2CreateInfo flags2;
+     VkPipeline vk_libraries[3];
+     uint32_t library_count = 0;
+@@ -6753,6 +6785,12 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
+     if (flags2.flags)
+         vk_prepend_struct(&create_info, &flags2);
+ 
++    if (state->device->ssbo_vectorize)
++    {
++        vkd3d_init_pipeline_robustness(&robustness_info);
++        vk_prepend_struct(&create_info, &robustness_info);
++    }
++
+     vr = VK_CALL(vkCreateGraphicsPipelines(state->device->vk_device,
+             vk_cache, 1, &create_info, NULL, vk_pipeline));
+ 
+@@ -6792,6 +6830,7 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+     struct vkd3d_queue_timeline_trace_cookie cookie;
+     struct d3d12_device *device = state->device;
+     VkGraphicsPipelineCreateInfo pipeline_desc;
++    VkPipelineRobustnessCreateInfoEXT robustness_info;
+     VkPipelineViewportStateCreateInfo vp_desc;
+     VkPipelineCreateFlags2CreateInfo flags2;
+     VkPipelineCreationFeedbackEXT feedback;
+@@ -6964,6 +7003,12 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+     if (flags2.flags)
+         vk_prepend_struct(&pipeline_desc, &flags2);
+ 
++    if (device->ssbo_vectorize)
++    {
++        vkd3d_init_pipeline_robustness(&robustness_info);
++        vk_prepend_struct(&pipeline_desc, &robustness_info);
++    }
++
+     vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, vk_cache, 1, &pipeline_desc, NULL, &vk_pipeline));
+ 
+     if (vkd3d_queue_timeline_trace_cookie_is_valid(cookie))
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 26b09c1..733af24 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -173,6 +173,7 @@ struct vkd3d_vulkan_info
+     bool EXT_device_generated_commands;
+     bool EXT_image_view_min_lod;
+     bool EXT_robustness2;
++    bool EXT_pipeline_robustness;
+     bool EXT_shader_stencil_export;
+     bool EXT_transform_feedback;
+     bool EXT_vertex_attribute_divisor;
+@@ -5396,6 +5397,7 @@ struct vkd3d_physical_device_info
+     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vertex_divisor_features;
+     VkPhysicalDeviceCustomBorderColorFeaturesEXT custom_border_color_features;
+     VkPhysicalDeviceRobustness2FeaturesEXT robustness2_features;
++    VkPhysicalDevicePipelineRobustnessFeaturesEXT pipeline_robustness_features;
+     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT extended_dynamic_state2_features;
+     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT extended_dynamic_state3_features;
+     VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_descriptor_features;
+@@ -5969,6 +5971,7 @@ struct d3d12_device
+     struct vkd3d_timestamp_profiler *timestamp_profiler;
+ #endif
+     uint64_t shader_interface_key;
++    bool ssbo_vectorize;
+     uint32_t device_has_dgc_templates;
+ 
+     struct vkd3d_device_swapchain_info swapchain_info;

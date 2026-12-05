@@ -1185,6 +1185,7 @@ pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,
     pub(crate) arena_uses: std::sync::atomic::AtomicBool,
+    pub(super) copy_dirty: std::sync::atomic::AtomicBool,
     allocator: Mutex<Aged>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
@@ -1295,6 +1296,18 @@ pub(crate) fn keep_host_buffers() -> bool {
     })
 }
 
+/// Whether either the card's local VRAM (`used >= budget`) or shared/GTT
+/// memory (`shared_used >= 95% shared_budget`) is at or near its ceiling.
+///
+/// Checking shared/GTT at 95% prevents `VICTORY_KEEP_HOST_BUFFERS=1` from
+/// holding onto aged command allocators until Linux hits its ~7.8 GiB GTT /
+/// zram swap cliff (raising this to 98% caused multi-second kernel reclaim
+/// freezes), while staying above boot GTT usage (~82–90% on 16 GiB hosts).
+fn memory_over_budget([budget, used, shared_budget, shared_used]: [u64; 4]) -> bool {
+    (budget != 0 && used >= budget)
+        || (shared_budget != 0 && shared_used >= shared_budget.saturating_mul(95) / 100)
+}
+
 /// Whether the card's memory in use was at or over its budget at a look at
 /// most a tenth of a second ago (no budget known: not over).
 pub(crate) fn card_over_budget_lately() -> bool {
@@ -1308,23 +1321,52 @@ pub(crate) fn card_over_budget_lately() -> bool {
     }
     let over = host()
         .and_then(|h| h.video_memory())
-        .is_some_and(|[budget, used, ..]| budget != 0 && used >= budget);
+        .is_some_and(memory_over_budget);
     LAST.store((tenth << 1) | u64::from(over), Ordering::Relaxed);
     over
 }
 
+/// Caps budget-driven allocator trims under `VICTORY_KEEP_HOST_BUFFERS=1` to
+/// at most `MAX_PER_TENTH` per 100 ms window (`<= 20/s`): half the TLB-flush
+/// churn of `40/s`, yet fast enough to keep Linux GTT/RAM safely away from
+/// multi-second zram swap stalls.
+fn allow_budget_trim_in(state: &std::sync::atomic::AtomicU64, now_ms: u64) -> bool {
+    const MAX_PER_TENTH: u64 = 2;
+    let tenth = now_ms / 100 + 1;
+    loop {
+        let cur = state.load(Ordering::Relaxed);
+        let cur_tenth = cur >> 16;
+        let count = if cur_tenth == tenth { cur & 0xffff } else { 0 };
+        if count >= MAX_PER_TENTH {
+            return false;
+        }
+        let next = (tenth << 16) | (count + 1);
+        if state
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
 fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> bool {
+    static BUDGET_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let age = now.saturating_sub(slot.1);
     if age < ALLOCATOR_TRIM * 1000 {
         return false;
     }
     let keep = keep_host_buffers();
-    if !remake_for_age(age, keep, keep && card_over_budget_lately()) {
+    let over = keep && card_over_budget_lately();
+    if !remake_for_age(age, keep, over) {
         // Kept: counted once a trim period, as a remake it spares.
         slot.1 = now;
         let preludes = std::ptr::eq(count, &ALLOCATOR_TRIMS[1]);
         ALLOCATOR_KEPT[usize::from(preludes)].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if over && !allow_budget_trim_in(&BUDGET_TRIM, now) {
         return false;
     }
     let Some(host) = host() else {
@@ -1408,7 +1450,10 @@ fn command_memory_line() {
 
 #[cfg(test)]
 mod keep_tests {
-    use super::{ALLOCATOR_TRIM, COMMAND_COUNTS, command_memory_rates, remake_for_age};
+    use super::{
+        ALLOCATOR_TRIM, COMMAND_COUNTS, allow_budget_trim_in, command_memory_rates,
+        memory_over_budget, parse_late_most, remake_for_age,
+    };
 
     const AGE: u64 = ALLOCATOR_TRIM * 1000;
 
@@ -1449,6 +1494,46 @@ mod keep_tests {
         let r = command_memory_rates(&now, &before, 1.0);
         assert!(r.iter().all(|&v| v >= 0.0));
         assert_eq!(r.len(), COMMAND_COUNTS);
+    }
+
+    #[test]
+    fn budget_check_watches_both_vram_and_shared_gtt() {
+        const MIB: u64 = 1 << 20;
+        let vram = 16000 * MIB;
+        let gtt = 7952 * MIB;
+        // Both safely below their ceilings.
+        assert!(!memory_over_budget([vram, 9000 * MIB, gtt, 6000 * MIB]));
+        // Local VRAM at or over budget triggers trim.
+        assert!(memory_over_budget([vram, vram, gtt, 4000 * MIB]));
+        // Shared GTT reaching 95% triggers trim even when local VRAM has plenty of room
+        // (while staying above normal 82–90% boot GTT usage).
+        assert!(!memory_over_budget([vram, 8000 * MIB, gtt, 7000 * MIB]));
+        assert!(!memory_over_budget([vram, 8000 * MIB, gtt, 7554 * MIB]));
+        assert!(memory_over_budget([vram, 8000 * MIB, gtt, 7555 * MIB]));
+        // Zero/unknown budgets never falsely trigger.
+        assert!(!memory_over_budget([0, 9999 * MIB, 0, 9999 * MIB]));
+    }
+
+    #[test]
+    fn budget_trim_is_rate_limited_per_tenth_second() {
+        let state = std::sync::atomic::AtomicU64::new(0);
+        for _ in 0..2 {
+            assert!(allow_budget_trim_in(&state, 1000));
+        }
+        assert!(!allow_budget_trim_in(&state, 1050));
+        // Next 100 ms bucket resets the quota cleanly (<= 20 trims/sec).
+        assert!(allow_budget_trim_in(&state, 1100));
+    }
+
+    #[test]
+    fn late_most_override_parses_bounds() {
+        assert_eq!(parse_late_most("448"), Some(448));
+        assert_eq!(parse_late_most(" 512 "), Some(512));
+        assert_eq!(parse_late_most("64"), Some(64));
+        assert_eq!(parse_late_most("1024"), Some(1024));
+        assert_eq!(parse_late_most("32"), None);
+        assert_eq!(parse_late_most("2048"), None);
+        assert_eq!(parse_late_most("off"), None);
     }
 }
 
@@ -2578,10 +2663,30 @@ mod relay_tests {
     }
 }
 
-/// The most host lists in the air before the flights are settled: their dynamic
-/// descriptor slots, upload memory and scratch chunks are held until then, and
-/// a frame's lists held all at once ran the slots out before (run 45).
+/// The default most host lists in the air before the flights are settled:
+/// their dynamic descriptor slots, upload memory and scratch chunks are held
+/// until then, and a frame's lists held all at once ran the slots out before
+/// (run 45). Override with `VICTORY_LATE_MOST` (`64..=1024`; e.g. `448` holds
+/// ~2 frames of ~200 lists without blocking `sender` 10–16 ms/frame).
 const LATE_MOST: usize = 256;
+
+fn parse_late_most(spec: &str) -> Option<usize> {
+    spec.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| (64..=1024).contains(&n))
+}
+
+fn late_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_LATE_MOST")
+            .ok()
+            .as_deref()
+            .and_then(parse_late_most)
+            .unwrap_or(LATE_MOST)
+    })
+}
 
 struct PlacedFlight {
     number: u64,
@@ -3122,7 +3227,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// in calls of their own, and everything they refresh is brought up to date in
 /// front of the first ([`refresh_front`], without which a later part's title
 /// bytes under an earlier part's declared writes would go missing).
-pub(crate) const JOINS: (usize, usize) = (8, 48);
+pub(crate) const JOINS: (usize, usize) = (24, 128);
 
 /// Whether the parts of submissions joined in one ([`JOINS`]) go to the
 /// queue in one call, a list of ours that waits for everything before it
@@ -3443,12 +3548,18 @@ pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
 
+/// Settled flights held before recycling their host lists (~5 frames with
+/// cross-queue joining at ~6 flights/frame). Keeping `BURY_LAG` (128) flights
+/// here trapped ~20 frames (6,000–10,956 lists, ~690 MB scratch) and caused
+/// bursty drops/recreations against `list::IDLE_MOST`.
+const LANDED_LAG: usize = 32;
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(BURY_LAG as usize);
+        let n = line.landed.len().saturating_sub(LANDED_LAG);
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
@@ -3491,7 +3602,7 @@ fn late_threads() {
             fail(format_args!("no thread to reset the lists of submissions sent ahead: {e}"));
         }
         tracing::info!(
-            most = LATE_MOST,
+            most = late_most(),
             "submissions are sent to the card without a wait for each, and landed by a thread of its own"
         );
     });
@@ -3632,7 +3743,7 @@ fn late_line(frames: f64) {
         ms[WHY_READ],
         waits[WHY_RUN],
         ms[WHY_RUN],
-        LATE_MOST,
+        late_most(),
         waits[WHY_MOST],
         ms[WHY_MOST],
         waits[WHY_FENCE],
@@ -4042,6 +4153,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
+                copy_dirty: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -4339,6 +4451,7 @@ impl Host {
             return;
         };
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let limit = late_most();
         let most = {
             let mut line = line();
             let Line {
@@ -4362,7 +4475,7 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= LATE_MOST
+            *flying >= limit
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -4370,7 +4483,7 @@ impl Host {
             self.settle(WHY_READ);
         } else if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -5229,6 +5342,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false, Ordering::Release);
+        self.copy_dirty.store(false, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             self.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8265,6 +8379,27 @@ impl Meter {
                 card[0] as f64 / frames / 1e6,
                 card[1] as f64 / frames,
             );
+            tracing::info!("{}", send::report());
+            {
+                // Alive is known only of the upload buffers whose holders
+                // count them; the others are counted when made alone.
+                let made = MADE.each_ref().map(|m| m.load(Ordering::Relaxed));
+                tracing::info!(
+                    "host buffers by who makes them, since the start: {} upload buffers made ({} MB), of them alive now \
+                         {} MB of list scratch, {} MB of the lists' other uploads, {} MB of what submissions send up \
+                         (the rest is not counted alive); {} shared buffers made ({} MB) and {} card buffers made ({} MB), \
+                         neither counted alive",
+                    made[0],
+                    made[1] >> 20,
+                    ALIVE[2].load(Ordering::Relaxed) >> 20,
+                    ALIVE[7].load(Ordering::Relaxed) >> 20,
+                    send::alive_bytes() >> 20,
+                    made[2],
+                    made[3] >> 20,
+                    made[4],
+                    made[5] >> 20,
+                );
+            }
             tracing::info!(
                 target: "stats",
                 fps = crate::two(fps),

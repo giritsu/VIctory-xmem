@@ -487,10 +487,22 @@ struct Pipeline {
     /// Skipped by `VICTORY_RT_HYBRID` or `VICTORY_RT_SKIP` (selective RT pass skip).
     #[cfg(windows)]
     rt_skip: bool,
+    /// Optional RTGI transparent/alpha volume trace group (`VICTORY_RTGI_ALPHA_SKIP`;
+    /// only active when `builder_runs()` is true / RT ON).
+    #[cfg(windows)]
+    rtgi_group: RtgiGroup,
     #[cfg(windows)]
     native: Option<Box<NativeGraphics>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RtgiGroup {
+    None,
+    /// Transparent/particle alpha GI volume trace (`CS_GatherAlphaVBuffer*`).
+    AlphaVBuffer,
+}
 
 #[cfg(windows)]
 struct NativeGraphics {
@@ -584,6 +596,7 @@ pub(crate) fn create_native_graphics(
         host: Arc::new(make::Pending::without_host()),
         builder: false,
         rt_skip: false,
+        rtgi_group: RtgiGroup::None,
         native: Some(Box::new(NativeGraphics {
             key,
             state,
@@ -859,8 +872,74 @@ fn should_rt_skip(shaders: &[Arc<Shader>], builder: bool) -> bool {
 }
 
 #[cfg(windows)]
+fn classify_rtgi_group(shaders: &[Arc<Shader>], builder: bool) -> RtgiGroup {
+    if builder {
+        return RtgiGroup::None;
+    }
+    let [shader] = shaders else {
+        return RtgiGroup::None;
+    };
+    if shader.stage != "compute" {
+        return RtgiGroup::None;
+    }
+    let Some(name) = shader.debug_name.as_deref() else {
+        return RtgiGroup::None;
+    };
+    let name_lc = name.to_ascii_lowercase();
+    let group = if name_lc.contains("gatheralphavbuffer") {
+        RtgiGroup::AlphaVBuffer
+    } else {
+        RtgiGroup::None
+    };
+    if group != RtgiGroup::None && rtgi_alpha_skip() {
+        tracing::info!(
+            hash = %shader.hash,
+            name,
+            ?group,
+            "RTGI: classified optional alpha volume compute pipeline"
+        );
+    }
+    group
+}
+
+/// Optional skip of `CS_GatherAlphaVBuffer*` (`VICTORY_RTGI_ALPHA_SKIP=1`; RT ON only).
+#[cfg(windows)]
+fn rtgi_alpha_skip() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        let on = std::env::var("VICTORY_RTGI_ALPHA_SKIP")
+            .ok()
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("RTGI alpha volume trace skipped (VICTORY_RTGI_ALPHA_SKIP=1; RT ON only)");
+        }
+        on
+    })
+}
+
+#[cfg(windows)]
+fn rtgi_skip_for_group(group: RtgiGroup, alpha_skip: bool) -> bool {
+    match group {
+        RtgiGroup::None => false,
+        RtgiGroup::AlphaVBuffer => alpha_skip,
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn is_rt_skipped(this: This) -> bool {
-    !this.is_null() && pipeline(this).rt_skip
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    if p.rt_skip {
+        return true;
+    }
+    // Optional alpha volume skip applies strictly to RT ON (`builder_runs()`)
+    // so RT OFF behavior and visuals are never altered.
+    if p.rtgi_group != RtgiGroup::None && builder_runs() {
+        return rtgi_skip_for_group(p.rtgi_group, rtgi_alpha_skip());
+    }
+    false
 }
 
 fn hand_out(
@@ -890,6 +969,8 @@ fn hand_out(
     #[cfg(windows)]
     let rt_skip = should_rt_skip(&shaders, builder);
     #[cfg(windows)]
+    let rtgi_group = classify_rtgi_group(&shaders, builder);
+    #[cfg(windows)]
     make::early(
         &host,
         !builder && shaders.len() == 1 && shaders[0].stage == "compute",
@@ -910,6 +991,8 @@ fn hand_out(
         builder,
         #[cfg(windows)]
         rt_skip,
+        #[cfg(windows)]
+        rtgi_group,
         #[cfg(windows)]
         native: None,
         shaders,
@@ -978,6 +1061,7 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         host: Arc::new(make::Pending::without_host()),
         builder: false,
         rt_skip: false,
+        rtgi_group: RtgiGroup::None,
         native: None,
         shaders: Vec::new(),
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -1313,5 +1397,14 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rtgi_alpha_skip_is_opt_in() {
+        assert!(!rtgi_skip_for_group(RtgiGroup::None, false));
+        assert!(!rtgi_skip_for_group(RtgiGroup::None, true));
+        assert!(!rtgi_skip_for_group(RtgiGroup::AlphaVBuffer, false));
+        assert!(rtgi_skip_for_group(RtgiGroup::AlphaVBuffer, true));
     }
 }

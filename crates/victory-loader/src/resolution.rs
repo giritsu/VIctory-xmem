@@ -269,6 +269,21 @@ pub(crate) const OWN_SCALE: Site = Site {
     bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
 };
 
+/// +0x1fb4300 (`SeriesS_OwnUpscalerMax`): returns `1.0f` on Series S vs `2/3`
+/// on Series X, causing `OwnUpscaler_Init` (+0x28f1e70) to allocate full 1.0x
+/// render targets even at <= 2/3 render scale (2.25x VRAM). NOPing `jne +0x0a`
+/// at +0x1fb430b makes Series S return `2/3` like Series X.
+pub(crate) const OWN_MAX_SCALE: Site = Site {
+    at: 0x1fb4300,
+    what: "Series S own upscaler max render target scale",
+    bytes: &[
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 28h
+        0xe8, 0x37, 0x0e, 0x0c, 0xfe, // call +0x75140 (IsSeriesS)
+        0x84, 0xc0, // test al, al
+        0x75, 0x0a, // jne +0x0a (returns 1.0f)
+    ],
+};
+
 /// FidelityFX's render size method, +0x28ef680, and its padding: the scale
 /// is 1.0 (+0x5fc6ed8) or, on Series S, 2/3 (+0x615d95c), loaded at +0x28
 /// and +0x32.
@@ -456,6 +471,13 @@ pub(crate) fn own_scale_code(scale: f32) -> Vec<u8> {
     c
 }
 
+/// What goes at [`OWN_MAX_SCALE`]: NOPs the Series S branch so max scale is `2/3`.
+pub(crate) fn own_max_scale_code() -> Vec<u8> {
+    let mut c = OWN_MAX_SCALE.bytes.to_vec();
+    c[11..13].copy_from_slice(&[0x90, 0x90]);
+    c
+}
+
 /// What goes at [`FFX_SCALE`] for `scale`: both loads read `scale`, written
 /// into the padding at +0x64.
 pub(crate) fn ffx_scale_code(scale: f32) -> Vec<u8> {
@@ -558,6 +580,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
+        asked.push((&OWN_MAX_SCALE, own_max_scale_code(), "2/3 max".into()));
     }
     if let Some(s) = asked_ffx_scale() {
         asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
@@ -826,6 +849,10 @@ mod tests {
             pool_check_code(),
             [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]
         );
+        let max = own_max_scale_code();
+        assert_eq!(max.len(), OWN_MAX_SCALE.bytes.len());
+        assert_eq!(&max[..11], &OWN_MAX_SCALE.bytes[..11]);
+        assert_eq!(&max[11..], &[0x90, 0x90]);
     }
 
     #[cfg(windows)]

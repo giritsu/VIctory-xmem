@@ -118,6 +118,16 @@ pub(super) trait Work: Send {
     }
 }
 
+/// Whether the submitting thread may join ready submissions across queues
+/// (e.g. Direct and Compute alternating on memory-value waits) into one
+/// `ExecuteCommandLists` batch, preserving per-queue FIFO order and present
+/// boundaries. On by default; set `VICTORY_CROSS_QUEUE_JOIN=0` to restrict
+/// joining to one queue at a time.
+fn cross_queue_join() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CROSS_QUEUE_JOIN").is_none_or(|v| v != "0"))
+}
+
 struct Entry<W> {
     number: u64,
     queue: usize,
@@ -131,9 +141,9 @@ struct State<W> {
     items: VecDeque<Entry<W>>,
     /// The number the next entry gets.
     next: u64,
-    /// The queue whose entry is being done now (it is no longer in `items`;
-    /// what that queue is given stays behind it all the same).
-    running: Option<usize>,
+    /// The queues whose entries are being done now (no longer in `items`;
+    /// what any of those queues is given stays behind it all the same).
+    running: Vec<usize>,
     /// Times a look at the line was asked for, and the last of them that a
     /// whole look has followed.
     asked: u64,
@@ -175,7 +185,7 @@ impl<W: Work> Lane<W> {
             state: Mutex::new(State {
                 items: VecDeque::new(),
                 next: 0,
-                running: None,
+                running: Vec::new(),
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -226,7 +236,7 @@ impl<W: Work> Lane<W> {
     /// in between.
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
-        if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
+        if always || state.running.contains(&queue) || state.items.iter().any(|e| e.queue == queue) {
             Self::put(&mut state, queue, what, 0);
         } else {
             now();
@@ -259,7 +269,7 @@ impl<W: Work> Lane<W> {
             .collect();
         folded.iter().for_each(W::settle);
         let mut state = self.lock();
-        if state.items.is_empty() && state.running.is_none() {
+        if state.items.is_empty() && state.running.is_empty() {
             return;
         }
         state.asked += 1;
@@ -402,7 +412,7 @@ impl<W: Work> Lane<W> {
             let Some(entry) = state.items.remove(at) else {
                 return false;
             };
-            state.running = Some(entry.queue);
+            state.running.push(entry.queue);
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
@@ -420,7 +430,7 @@ impl<W: Work> Lane<W> {
             // everything after it (they share its number; the first of them
             // is found first).
             let mut state = self.lock();
-            state.running = None;
+            state.running.clear();
             let at = state
                 .items
                 .iter()
@@ -431,16 +441,50 @@ impl<W: Work> Lane<W> {
             self.moved.notify_all();
             return true;
         }
-        // What follows it in its queue, if that can go with it. (Nobody else
-        // takes anything out, and what comes in goes to the end.)
+        // What follows it in its queue — and, with cross-queue joining, the
+        // head of any other queue before the next present boundary — if that
+        // can go with it. (Nobody else takes anything out, and what comes in
+        // goes to the end.)
+        let cross_queue = cross_queue_join();
+        let mut queues: Vec<usize> = vec![entry.queue];
+        let mut cur_queue = entry.queue;
+        let mut blocked: Vec<usize> = Vec::new();
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
-                let at = state
+                let join_limit = state
                     .items
                     .iter()
-                    .position(|e| e.queue == entry.queue && e.number < limit);
-                at.and_then(|at| Some((at, state.items.remove(at)?)))
+                    .find(|e| e.number < limit && e.what.shows())
+                    .map_or(limit, |e| e.number);
+                let at = if !blocked.contains(&cur_queue) {
+                    state
+                        .items
+                        .iter()
+                        .position(|e| e.queue == cur_queue && e.number < join_limit)
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    if !cross_queue {
+                        return None;
+                    }
+                    let mut seen: Vec<usize> = Vec::new();
+                    state.items.iter().position(|e| {
+                        if e.number >= join_limit || seen.contains(&e.queue) {
+                            return false;
+                        }
+                        seen.push(e.queue);
+                        !blocked.contains(&e.queue)
+                    })
+                });
+                at.and_then(|at| {
+                    let next = state.items.remove(at)?;
+                    if !state.running.contains(&next.queue) {
+                        state.running.push(next.queue);
+                    }
+                    Some((at, next))
+                })
             };
             let Some((at, next)) = next else {
                 break;
@@ -448,13 +492,25 @@ impl<W: Work> Lane<W> {
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
+                let q = next.queue;
                 let mut state = self.lock();
                 if free {
+                    if !queues.contains(&q) {
+                        state.running.retain(|&rq| rq != q);
+                    }
                     Self::unfold(&mut state, at, next);
                     continue;
                 }
                 state.items.insert(at, next);
-                break;
+                if !queues.contains(&q) {
+                    state.running.retain(|&rq| rq != q);
+                }
+                drop(state);
+                if !cross_queue {
+                    break;
+                }
+                blocked.push(q);
+                continue;
             }
             let Entry {
                 number,
@@ -467,13 +523,19 @@ impl<W: Work> Lane<W> {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
+                    if !queues.contains(&queue) {
+                        queues.push(queue);
+                    }
+                    cur_queue = queue;
+                    blocked.clear();
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(
+                    let mut state = self.lock();
+                    state.items.insert(
                         at,
                         Entry {
                             number,
@@ -482,19 +544,29 @@ impl<W: Work> Lane<W> {
                             mark: theirs,
                         },
                     );
-                    break;
+                    if !queues.contains(&queue) {
+                        state.running.retain(|&rq| rq != queue);
+                    }
+                    drop(state);
+                    if !cross_queue {
+                        break;
+                    }
+                    blocked.push(queue);
                 }
             }
         }
         if runs > 0 {
-            let floor = self.lock().floor(entry.queue);
+            let floor = {
+                let state = self.lock();
+                queues.iter().map(|&q| state.floor(q)).max().unwrap_or(0)
+            };
             entry.what.marked(mark.max(floor));
             units = entry.what.units();
         }
         entry.what.go(forced);
         {
             let mut state = self.lock();
-            state.running = None;
+            state.running.clear();
             state.presents -= usize::from(shows);
             state.runs -= runs;
         }
@@ -1382,21 +1454,78 @@ mod tests {
         let limit = lane.lock().next;
         lane.push(1, [part("later")]);
         lane.look(limit);
-        assert_eq!(
-            *log.lock().unwrap(),
-            [
+        let expected: Vec<&str> = if cross_queue_join() {
+            vec![
+                "a+b+c",
+                "other queue+behind a's signal+d",
+                "held",
+                "present",
+                "next frame",
+            ]
+        } else {
+            vec![
                 "a+b+c",
                 "other queue+behind a's signal",
                 "d",
                 "held",
                 "present",
-                "next frame"
-            ],
+                "next frame",
+            ]
+        };
+        assert_eq!(
+            *log.lock().unwrap(),
+            expected,
             "{:?}",
             lane.lock().items.len()
         );
         look(&lane);
         assert_eq!(log.lock().unwrap().last().unwrap(), "later");
+        let state = lane.lock();
+        assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+    }
+
+    /// Ping-pong dependencies across two queues join in one batch when
+    /// cross-queue joining is on, without pulling work past a Present boundary.
+    #[test]
+    fn cross_queue_joining_walks_ping_pong_waits_and_respects_present() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f1 = fence();
+        let f2 = fence();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        // Direct (1) signals f1 -> Compute (2) waits f1, signals f2 -> Direct (1) waits f2.
+        lane.push(
+            1,
+            [
+                part("d1"),
+                T::Signal(f1, 1, log.clone()),
+                T::Wait(f2, 1),
+                part("d2"),
+            ],
+        );
+        lane.push(
+            2,
+            [
+                T::Wait(f1, 1),
+                part("c1"),
+                T::Signal(f2, 1, log.clone()),
+            ],
+        );
+        lane.push(1, [T::Present("present", log.clone())]);
+        // Queue 2 work after Present must not be pulled before Present.
+        lane.push(2, [part("after_present")]);
+        look(&lane);
+        if cross_queue_join() {
+            assert_eq!(
+                *log.lock().unwrap(),
+                ["d1+c1+d2", "present", "after_present"]
+            );
+        } else {
+            assert_eq!(
+                *log.lock().unwrap(),
+                ["d1", "c1", "d2", "present", "after_present"]
+            );
+        }
         let state = lane.lock();
         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
     }
@@ -1455,7 +1584,7 @@ mod tests {
         assert_eq!(value(f), 0);
         assert!(log.lock().unwrap().is_empty());
         // A fence behind a submission being done (no longer in the line).
-        while lane.lock().running.is_none() {
+        while lane.lock().running.is_empty() {
             std::thread::yield_now();
         }
         lane.push(1, [T::Run("second", log.clone())]);
