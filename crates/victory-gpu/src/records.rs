@@ -1054,6 +1054,11 @@ impl Canon {
             let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&slot) = map.get(&key) {
                 self.named[slot as usize].store(frame, Relaxed);
+                let placed = matches!(view, View::Placed(..));
+                drop(map);
+                if placed {
+                    let _ = self.host.remake(slot, self.handle(slot));
+                }
                 return slot;
             }
             let mut slot = self.take();
@@ -1063,6 +1068,11 @@ impl Canon {
                 self.reclaim_at_least(1024, SLOTS, rest, rest);
                 map = shard.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(&slot) = map.get(&key) {
+                    let placed = matches!(view, View::Placed(..));
+                    drop(map);
+                    if placed {
+                        let _ = self.host.remake(slot, self.handle(slot));
+                    }
                     return slot;
                 }
                 slot = self.take();

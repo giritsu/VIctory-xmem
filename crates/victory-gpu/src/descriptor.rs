@@ -140,7 +140,7 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
-fn mirror(handle: u64) {
+fn mirror(handle: u64, remake: bool) {
     // Renderer port #2: its record is looked at again with the title's own.
     let marked = crate::port_descriptors::mark(handle);
     if marked {
@@ -171,7 +171,11 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                if remake {
+                    host.remake(index, handle);
+                } else {
+                    host.mirror(index, handle, false);
+                }
             }
         }
     }
@@ -1338,6 +1342,7 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    let placed = matches!(view, View::Placed(..));
     #[cfg(windows)]
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         let [i, generation] = words_for(view.clone());
@@ -1367,7 +1372,7 @@ fn record(handle: u64, view: View) {
             }
         };
         put_whole_record(handle, [VIEW_TAG, i, generation, word], tail);
-        mirror(handle);
+        mirror(handle, placed);
         return;
     }
     let [i, generation] = words_for(view);
@@ -1375,7 +1380,7 @@ fn record(handle: u64, view: View) {
     let words = [VIEW_TAG, i, generation];
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     #[cfg(windows)]
-    mirror(handle);
+    mirror(handle, placed);
 }
 
 /// The whole view record at `handle` (a 32-byte slot) in one 32-byte store
@@ -1691,7 +1696,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+            mirror(dst + i * step, false);
         }
     }
 }

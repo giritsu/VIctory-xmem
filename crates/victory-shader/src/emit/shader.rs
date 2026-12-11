@@ -7,6 +7,39 @@ use std::collections::HashMap;
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+#[cfg(test)]
+thread_local! {
+    /// `(sampler, nonuniform)` of each view-heap handle made on this thread
+    /// ([`Shader::heap_handle_at`]), for tests.
+    pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Recorded `dx.op` and handle annotation strings on this thread while
+    /// [`recording`] is active, for tests.
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(make: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(ops) = r.borrow_mut().as_mut() {
+            ops.push(make());
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let prev = RECORDED.with(|r| r.borrow_mut().replace(Vec::new()));
+    let out = f();
+    let ops = RECORDED.with(|r| {
+        let taken = r.borrow_mut().take().unwrap_or_default();
+        *r.borrow_mut() = prev;
+        taken
+    });
+    (out, ops)
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -701,6 +734,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -1021,6 +1056,8 @@ impl Shader {
     }
 
     pub(crate) fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -1100,6 +1137,8 @@ impl Shader {
             flags::RESOURCE_HEAP
         };
         self.nonuniform_handles += u32::from(nonuniform);
+        #[cfg(test)]
+        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -1562,6 +1601,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // (`VICTORY_JOIN_EDGES`: one exit block for a loop whose exits all lead
+        // to one join, as DXC writes them; before the latches are made one)
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
         self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);

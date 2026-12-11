@@ -51,6 +51,23 @@ const IS_FREE_NODE_HEAD_A: Site = Site {
 const IS_FREE_NODE_HEAD_A_FIXED: [u8; 9] =
     [0x66, 0x39, 0x0d, 0x4e, 0x9d, 0x5b, 0x08, 0x76, 0x0a];
 
+/// `aud_mix_output_streams_q` early-return lock leak (`larp` #211 / `96dac891`):
+/// when the title has no audio output stream, `je title+0x526_7CFB` at
+/// `+0x526_7747` returns without releasing the stream manager's lock, stalling
+/// the audio thread until command buffers overflow (~15 s in, `0x80000003`).
+/// Point it at the function's own unlocking exit (`+0x526_7C7F`).
+const AUDIO_MIX_EARLY_RET: Site = Site {
+    at: 0x526_7747,
+    what: "audio mix early return without unlock",
+    bytes: &[0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+};
+const AUDIO_MIX_EARLY_RET_FIXED: [u8; 6] = [0x0F, 0x84, 0x32, 0x05, 0x00, 0x00];
+const AUDIO_MIX_UNLOCK_TAIL: usize = 0x526_7C7F;
+const AUDIO_MIX_UNLOCK_TAIL_BYTES: [u8; 30] = [
+    0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41,
+    0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
+];
+
 #[cfg(windows)]
 type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
 #[cfg(windows)]
@@ -204,7 +221,60 @@ unsafe fn patch_is_free_node(base: usize, size: usize) {
     }
 }
 
-/// Applies the range-allocator race and sentinel fixes to the title image.
+#[cfg(windows)]
+unsafe fn patch_audio_mix_unlock(base: usize, size: usize) {
+    use crate::frame_rate::Patched;
+
+    if AUDIO_MIX_UNLOCK_TAIL + AUDIO_MIX_UNLOCK_TAIL_BYTES.len() > size {
+        return;
+    }
+    // Verify the unlocking epilogue matches this exact build before patching.
+    // SAFETY: checked within `[base, base + size)`; nothing runs yet.
+    let tail = unsafe {
+        std::slice::from_raw_parts(
+            (base + AUDIO_MIX_UNLOCK_TAIL) as *const u8,
+            AUDIO_MIX_UNLOCK_TAIL_BYTES.len(),
+        )
+    };
+    if tail != AUDIO_MIX_UNLOCK_TAIL_BYTES {
+        tracing::warn!(
+            site = format_args!("{:#x}", AUDIO_MIX_UNLOCK_TAIL),
+            "audio mix unlock: unlocking exit bytes differ, not patched (another build?)"
+        );
+        return;
+    }
+    // SAFETY: caller's promise.
+    let done = unsafe {
+        crate::resolution::write(
+            base,
+            size,
+            &AUDIO_MIX_EARLY_RET,
+            &AUDIO_MIX_EARLY_RET_FIXED,
+        )
+    };
+    let offset = format!("{:#x}", AUDIO_MIX_EARLY_RET.at);
+    match done {
+        Patched::Done => {
+            tracing::info!(
+                site = %offset,
+                tail = format_args!("{:#x}", AUDIO_MIX_UNLOCK_TAIL),
+                "audio mix unlock: early return retargeted to unlocking exit"
+            );
+        }
+        Patched::Differs => {
+            tracing::warn!(
+                site = %offset,
+                "audio mix unlock: early return not patched, unexpected bytes (another build?)"
+            );
+        }
+        Patched::Failed(why) => {
+            tracing::warn!(site = %offset, why, "audio mix unlock: early return not patched");
+        }
+    }
+}
+
+/// Applies the range-allocator race, sentinel, and audio mix unlock fixes to
+/// the title image.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
@@ -215,6 +285,7 @@ pub unsafe fn apply(base: usize, size: usize) {
     unsafe {
         hook_slot_ensure(base, size);
         patch_is_free_node(base, size);
+        patch_audio_mix_unlock(base, size);
     }
 }
 
@@ -229,6 +300,17 @@ mod tests {
         assert_eq!(IS_FREE_NODE_HEAD_A.bytes[7], 0x74);
         assert_eq!(IS_FREE_NODE_HEAD_A_FIXED[7], 0x76);
         assert_eq!(IS_FREE_NODE_HEAD_A.bytes[8], IS_FREE_NODE_HEAD_A_FIXED[8]);
+    }
+
+    #[test]
+    fn audio_mix_early_return_retargets_to_unlocking_tail() {
+        assert_eq!(&AUDIO_MIX_EARLY_RET.bytes[..2], &[0x0F, 0x84]);
+        assert_eq!(&AUDIO_MIX_EARLY_RET_FIXED[..2], &[0x0F, 0x84]);
+        let next = AUDIO_MIX_EARLY_RET.at as i64 + 6;
+        let old = i32::from_le_bytes(AUDIO_MIX_EARLY_RET.bytes[2..].try_into().unwrap()) as i64;
+        let new = i32::from_le_bytes(AUDIO_MIX_EARLY_RET_FIXED[2..].try_into().unwrap()) as i64;
+        assert!(next + old > AUDIO_MIX_UNLOCK_TAIL as i64);
+        assert_eq!(next + new, AUDIO_MIX_UNLOCK_TAIL as i64);
     }
 
     #[test]

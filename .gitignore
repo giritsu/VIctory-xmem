@@ -12,6 +12,8 @@
 # Local configuration (contains paths to YOUR files)
 /victory.toml
 
+trainer
+
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
 /games/

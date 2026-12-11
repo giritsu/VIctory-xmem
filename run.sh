@@ -264,20 +264,28 @@ avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
 kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
 avail=$((avail+${kept:-0}))
 keep_free=${KEEP_FREE:-$(( total <= 18432 ? 2048 : 8192 ))}
-cap=$((avail-keep_free))
-if (( cap < 2048 )); then
-  if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
-  cap=2048
+if [ -n "${MEMORY_MAX:-}" ]; then
+  cap=$MEMORY_MAX
+else
+  cap=$((avail-keep_free))
+  if (( cap < 2048 )); then
+    if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
+    cap=2048
+  fi
 fi
 if [ ! -f /proc/self/fd/1 ]; then
   log=$state/run/$mode-$(date +%Y%m%d-%H%M%S).log
   ln -sfn "$log" "$state/run/last.log"
   exec > >(tee "$log") 2>&1
 fi
-echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe | RADV_PERFTEST=${RADV_PERFTEST:-}"
-if [ "$mode" = play ]; then source "$root/tools/audio-preflight.sh"; audio_preflight; fi
 source "$root/tools/memory-preflight.sh"
-swap_limit=$(memory_swap_limit "${SWAP_MAX_MB:-}") || exit 1
+if [ -n "${SWAP_MAX:-}" ]; then
+  swap_limit=$SWAP_MAX
+else
+  swap_limit=$(memory_swap_limit "${SWAP_MAX_MB:-}") || exit 1
+fi
+echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe | MemoryMax=${cap}M | SwapMax=${swap_limit} | RADV_PERFTEST=${RADV_PERFTEST:-}"
+if [ "$mode" = play ]; then source "$root/tools/audio-preflight.sh"; audio_preflight; fi
 if [ "$mode" = play ]; then gtt_preflight; fi
 # Play in a world runs at 10 GiB and more of its own (besides the title's
 # graphics memory, which is the driver's): under a cap below that it swaps,
@@ -320,8 +328,13 @@ case "${STEAM_UID_MAP:-auto}" in
     ;;
   *) echo "STEAM_UID_MAP must be auto, 0 or 1." >&2; exit 1;;
 esac
-"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" -- \
-  unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+if [ -n "${PROTON_DIR:-}" ] && [ "$uid_map" = -rnm ]; then
+  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" -- \
+    "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+else
+  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" -- \
+    unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+fi
 code=$?
 if [ "$code" -eq 53 ]; then
   echo "exit code 53 (STATUS_DLL_NOT_FOUND): Wine/Proton (${PROTON_DIR:-$WINE_BIN}) is missing a required Windows 10 DLL or the prefix is incomplete." >&2

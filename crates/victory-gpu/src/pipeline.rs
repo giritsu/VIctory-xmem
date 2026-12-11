@@ -76,6 +76,10 @@ pub(crate) struct Shader {
     pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
     pub(crate) bake: bool,
+    /// One-time bake, decoration blend, or LUT integration pixel shader whose
+    /// pipeline must never be budget-dropped.
+    #[cfg(windows)]
+    pub(crate) lasting: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// Quad sample mask variant of a pixel shader, made lazily on first use.
@@ -147,6 +151,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 bake: stage == "pixel"
                     && crate::draw::BAKE_PIXEL_SHADERS.contains(&&full.to_hex()[..16]),
+                #[cfg(windows)]
+                lasting: stage == "pixel"
+                    && (crate::draw::BAKE_PIXEL_SHADERS.contains(&&full.to_hex()[..16])
+                        || crate::draw::LASTING_PIXEL_SHADERS.contains(&&full.to_hex()[..16])),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -273,6 +281,7 @@ fn coverage_shader(source: &Arc<Shader>) -> Option<Arc<Shader>> {
         Some(Arc::new(Shader {
             stage: "pixel", hash: format!("{}-sample-coverage-v1", source.hash),
             material_fields: None, container: Vec::new(), ambient: None, probe: None, bake: false,
+            lasting: source.lasting,
             translated: OnceLock::from(Some(translated)), quad: OnceLock::new(),
             coverage: OnceLock::new(),
         }))
@@ -309,6 +318,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         ambient: None,
         probe: None,
         bake: false,
+        lasting: false,
         translated,
         quad: OnceLock::new(),
         coverage: OnceLock::new(),

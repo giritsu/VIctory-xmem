@@ -554,6 +554,25 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] = [
     "280967ad158cee0b",
 ];
 
+/// One-time decoration blend and LUT integration pixel shaders
+/// (`PS_DecorationBlend_*`, env BRDF / area light / hair phase LUTs):
+/// kept separate from [`BAKE_PIXEL_SHADERS`] so they do not trigger broad
+/// decoration-bake texture passes, while still marked lasting in the pipeline
+/// compiler so `VICTORY_PIPELINE_WAIT_MS` never budget-drops them.
+pub(crate) const LASTING_PIXEL_SHADERS: [&str; 8] = [
+    // PS_DecorationBlend_* (one-time character decoration passes)
+    "fcee612943c008e0",
+    "d126bcae5d5d8d26",
+    // One-time env BRDF / area light / hair phase LUT integration:
+    // dropped once, these targets stay zeroed (black skin, crushed interiors).
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+];
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -5756,6 +5775,145 @@ impl State {
                     depth_size: [of.Width as u32, of.Height],
                 },
             );
+        }
+        if matches!(
+            role,
+            Role::IrradianceSh | Role::PrimarySh | Role::LightMixerSh
+        ) {
+            let slot_off = match role {
+                Role::IrradianceSh => crate::ambient::IRRADIANCE_SH,
+                Role::PrimarySh => crate::ambient::PRIMARY_SH,
+                Role::LightMixerSh => crate::ambient::LIGHTMIXER_SH,
+                _ => unreachable!(),
+            };
+            if role == Role::PrimarySh {
+                static LOGGED_PRIMARY_2D: AtomicU64 = AtomicU64::new(0);
+                if LOGGED_PRIMARY_2D.swap(1, Ordering::Relaxed) == 0 {
+                    for dw in [16u32, 24, 32, 40] {
+                        if let Some((d, _)) = self.table_view(t, ResourceType::Uav, (1, dw)) {
+                            tracing::info!(
+                                program = %p.name,
+                                dword = dw,
+                                dim = d.Dimension.0,
+                                fmt = d.Format.0,
+                                w = d.Width,
+                                h = d.Height,
+                                depth = d.DepthOrArraySize,
+                                "ambient inspect: PrimarySh extra UAV"
+                            );
+                        }
+                    }
+                }
+            }
+            let Some((resource, _)) = self.bound_reflection(t, ResourceType::Uav, slot_off) else {
+                once!(?role, program = %p.name, "no SH probe UAV bound");
+                return false;
+            };
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot_off.0))
+            else {
+                return false;
+            };
+            let handle = table + u64::from(slot_off.1) * 4;
+            let Some((title_addr, byte_len)) = crate::descriptor::view(handle)
+                .as_ref()
+                .and_then(crate::descriptor::host::buffer_range)
+            else {
+                once!(?role, program = %p.name, "no SH probe buffer range");
+                return false;
+            };
+            let d = unsafe { resource.GetDesc() };
+            if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                || !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            {
+                once!(?role, program = %p.name, dim = d.Dimension.0, "SH probe UAV is not a UAV buffer");
+                return false;
+            }
+            let offset = if d.Width == byte_len {
+                0
+            } else if let Some(shadow) = crate::shadow::find(title_addr, byte_len)
+                && shadow.buffer.as_raw() == resource.as_raw()
+            {
+                shadow.offset(title_addr)
+            } else {
+                once!(
+                    ?role,
+                    program = %p.name,
+                    title_addr = format_args!("{title_addr:#x}"),
+                    byte_len,
+                    host_width = d.Width,
+                    "SH probe UAV offset could not be verified"
+                );
+                return false;
+            };
+            if offset % 16 != 0 || offset + byte_len > d.Width || byte_len < 56 {
+                once!(?role, program = %p.name, offset, byte_len, host_width = d.Width, "SH probe UAV bounds invalid");
+                return false;
+            }
+            let probes = (byte_len / 56).min(65535 * 64) as u32;
+            static LOGGED_SH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let bit = 1u32 << (role as u32);
+            if LOGGED_SH.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                tracing::info!(
+                    ?role,
+                    program = %p.name,
+                    title_addr = format_args!("{title_addr:#x}"),
+                    offset,
+                    byte_len,
+                    host_width = d.Width,
+                    probes,
+                    "ambient SH clamp bound"
+                );
+            }
+            if crate::ambient::sh_cap() == 0.0 || probes == 0 {
+                return false;
+            }
+            let (title, heap) = self.view_heap();
+            let Some(slot) = heap.dynamic(1) else {
+                return false;
+            };
+            self.dynamic
+                .push((std::ptr::from_ref(title) as usize, slot, 1));
+            heap.raw_uav_at(slot, &resource, offset, byte_len);
+            list.keep(&resource);
+            let image = heap.gpu_handle(slot);
+            return crate::ambient::after(
+                list,
+                role,
+                &Views {
+                    image,
+                    depth: image,
+                    size: [probes, 1],
+                    slices: 1,
+                    depth_size: [probes, 1],
+                },
+            );
+        }
+        if matches!(role, Role::SkyRadiance | Role::ShadowMask) {
+            static LOGGED_DIAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let bit = 1u32 << (role as u32);
+            if LOGGED_DIAG.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                let dwords: &[u32] = if role == Role::SkyRadiance {
+                    &[16, 24, 40]
+                } else {
+                    &[16]
+                };
+                for &dw in dwords {
+                    if let Some((d, _)) = self.table_view(t, ResourceType::Uav, (1, dw)) {
+                        tracing::info!(
+                            ?role,
+                            program = %p.name,
+                            dword = dw,
+                            dim = d.Dimension.0,
+                            fmt = d.Format.0,
+                            w = d.Width,
+                            h = d.Height,
+                            depth = d.DepthOrArraySize,
+                            "ambient inspect: unhooked RT/sky UAV"
+                        );
+                    }
+                }
+            }
+            return false;
         }
         let at = match role {
             Role::Resolve => LIGHT,

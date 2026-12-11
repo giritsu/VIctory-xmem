@@ -70,6 +70,17 @@ pub(crate) enum Role {
     /// Clamps named reflection resolves (`VICTORY_AMBIENT_REFLECT_IN`, e.g.
     /// `CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha` for indoor glasses/eyes).
     ReflectedIn,
+    /// Clamps L2 SH world-space irradiance cache probes (`CS_IrradianceCache_IntegrateIrradianceSH`).
+    IrradianceSh,
+    /// Clamps L2 SH primary probes (`CS_Primary_PrefilterAndIntegrateIrradianceSH`).
+    PrimarySh,
+    /// Clamps L2 SH light-mixer irradiance samples for dynamic peds/vehicles
+    /// (`CS_LightMixer_SampleIrradianceCache`).
+    LightMixerSh,
+    /// Diagnostic-only inspection of `CS_SkyRadianceCache_Camera_BlurAndApply`.
+    SkyRadiance,
+    /// Diagnostic-only inspection of `CS_DenoiseShadowMaskLDSPacked`.
+    ShadowMask,
 }
 
 fn reflect_in() -> &'static [String] {
@@ -127,6 +138,16 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::ReflectedAlpha)
     } else if has(b"CS_UpdateHistory") {
         Some(Role::Reflected)
+    } else if has(b"CS_IrradianceCache_IntegrateIrradianceSH") {
+        Some(Role::IrradianceSh)
+    } else if has(b"CS_Primary_PrefilterAndIntegrateIrradianceSH") {
+        Some(Role::PrimarySh)
+    } else if has(b"CS_LightMixer_SampleIrradianceCache") {
+        Some(Role::LightMixerSh)
+    } else if has(b"CS_SkyRadianceCache_Camera_BlurAndApply") {
+        Some(Role::SkyRadiance)
+    } else if has(b"CS_DenoiseShadowMaskLDSPacked") {
+        Some(Role::ShadowMask)
     } else if reflect_in().iter().any(|name| has(name.as_bytes())) {
         Some(Role::ReflectedIn)
     } else {
@@ -137,10 +158,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// Where the resolve writes the diffuse light (R9G9B9E5 as 32-bit integers)
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
-/// (The depth plane's view: `(0, 464)` is the stencil plane, which read as
-/// depth put every point at the far plane with no normals, creases or places.)
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
-pub(crate) const DEPTH: (u8, u32) = (0, 688);
+pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
@@ -155,6 +174,10 @@ pub(crate) const REFLECTIONS_ALPHA: (u8, u32) = (1, 48);
 /// Candidate UAV slots for `VICTORY_AMBIENT_REFLECT_IN` programs
 /// (`CS_TemporalResolve2_Opaque` at `(1, 128)`, `CS_TemporalResolve1_Alpha` at `(1, 136)`).
 pub(crate) const REFLECTIONS_IN: [(u8, u32); 4] = [(1, 128), (1, 136), (1, 40), (1, 48)];
+/// L2 SH probe structured UAV buffer slots (56-byte stride: 27 fp16 SH + u16 meta).
+pub(crate) const IRRADIANCE_SH: (u8, u32) = (1, 24);
+pub(crate) const PRIMARY_SH: (u8, u32) = (1, 8);
+pub(crate) const LIGHTMIXER_SH: (u8, u32) = (1, 24);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -318,6 +341,27 @@ fn reflect_cap() -> f32 {
     })
 }
 
+/// Cap on world-space L2 SH irradiance probes (`IrradianceCache`, `Primary`,
+/// `LightMixer`) as a multiple of `cells[CELLS]` when ray tracing is off
+/// (`VICTORY_AMBIENT_SH=<multiple>`; unset: `1.2`; `0`: off).
+pub(crate) fn sh_cap() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_SH").unwrap_or_else(|_| "1.2".into());
+        let v = set
+            .trim()
+            .parse()
+            .ok()
+            .filter(|v: &f32| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        tracing::info!(
+            cap = v,
+            "world-space SH irradiance probe clamp (VICTORY_AMBIENT_SH)"
+        );
+        v
+    })
+}
+
 fn reflect_see_through() -> bool {
     static SET: OnceLock<bool> = OnceLock::new();
     *SET.get_or_init(|| std::env::var_os("VICTORY_REFLECT_SEE_THROUGH").is_none_or(|v| v != "0"))
@@ -455,23 +499,51 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// Short-range screen-space GI bounce strength and horizon sky-occlusion /
+/// building-shadow leak suppression (`VICTORY_AMBIENT_SSGI=<bounce>,<sky_occ>`,
+/// default `0.55,0.65` when ray tracing is off; `0,0` disables both).
+fn ssgi() -> [f32; 2] {
+    static SET: OnceLock<[f32; 2]> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let mut cfg = [0.55f32, 0.65f32];
+        if let Ok(set) = std::env::var("VICTORY_AMBIENT_SSGI") {
+            let mut parsed = false;
+            for (to, v) in cfg.iter_mut().zip(set.split(',')) {
+                if let Ok(v) = v.trim().parse::<f32>()
+                    && v.is_finite()
+                {
+                    *to = v.clamp(0.0, 1.5);
+                    parsed = true;
+                }
+            }
+            if parsed && set.trim() == "0" {
+                cfg = [0.0, 0.0];
+            }
+        }
+        tracing::info!(
+            bounce = cfg[0],
+            sky_occlusion = cfg[1],
+            "screen-space GI bounce & sky-occlusion shadow clamp (VICTORY_AMBIENT_SSGI)"
+        );
+        cfg
+    })
+}
+
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=19, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+#define SKY_AT (2 * CELLS + 1)
+#define GROUND_AT (2 * CELLS + 2)
 #define PX 160
 #define PY 90
-#define BINS 32
-// Where in `stats` (256 bytes; bytes 0..16 belong to `lightprobe`) the scale
-// of the cells as they are now to the slow mean is (`mean`, `gather`).
-#define SCALE_AT 200
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt; float least;
-    float filter;
+    float filter; float ssgi_bounce; float sky_occ;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -483,27 +555,6 @@ RWStructuredBuffer<float4> points : register(u2);
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
-
-// The octave of a brightness among BINS (0: black, below 2^-16).
-uint octave(float l) {
-    return l < exp2(-16.0) ? 0u : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
-}
-
-// The brightness below which that share of what was tallied by octaves is,
-// within the octave by the share below it (the lowest is black).
-float quantile(uint bins[BINS], float share) {
-    uint all = 0u;
-    for (uint i = 0u; i < BINS; i++) all += bins[i];
-    float middle = float(all) * share, before = 0.0;
-    for (uint j = 0u; j < BINS; j++) {
-        float n = float(bins[j]);
-        if (n > 0.0 && before + n >= middle) {
-            return j == 0u ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / n));
-        }
-        before += n;
-    }
-    return 0.0;
-}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -530,63 +581,33 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
-groupshared uint gs_bins[BINS];
-groupshared float gs_cap;
-groupshared float3 gs_part[64];
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
-void mean(uint gi : SV_GroupIndex) {
-    // A few bright cells (a lit sign, a lamp, a bright window coming into view)
-    // do not lift the light everywhere: no cell counts for more than the tenth
-    // brightest of them or four times the middle one, whichever is more; what
-    // it has above that it keeps for its surroundings alone (`gather`), as the
-    // share above it in its fourth part.
-    if (gi < BINS) gs_bins[gi] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint i = gi; i < CELLS; i += 64u) {
-        uint ignored;
-        InterlockedAdd(gs_bins[octave(dot(cells[i].rgb, LUMA))], 1u, ignored);
+[numthreads(1, 1, 1)]
+void mean() {
+    float3 sum = 0, top_sum = 0, bot_sum = 0;
+    uint top_n = CX * (CY / 4);
+    uint bot_start = CX * (CY - CY / 4);
+    for (uint i = 0; i < CELLS; i++) {
+        float3 c = cells[i].rgb;
+        sum += c;
+        if (i < top_n) top_sum += c;
+        if (i >= bot_start) bot_sum += c;
     }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0u) {
-        uint bins[BINS];
-        for (uint o = 0u; o < BINS; o++) bins[o] = gs_bins[o];
-        gs_cap = max(max(quantile(bins, 0.9), 4.0 * quantile(bins, 0.5)), 1e-6);
-    }
-    GroupMemoryBarrierWithGroupSync();
-    float cap = gs_cap;
-    float3 sum = 0;
-    for (uint j = gi; j < CELLS; j += 64u) {
-        float3 c = cells[j].rgb;
-        float l = dot(c, LUMA);
-        float k = l > cap ? cap / l : 1.0;
-        cells[j] = float4(c * k, 1.0 / k);
-        sum += c * k;
-    }
-    gs_part[gi] = sum;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint d = 32u; d > 0u; d >>= 1u) {
-        if (gi < d) gs_part[gi] += gs_part[gi + d];
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (gi != 0u) return;
     float4 was = cells[CELLS];
-    float3 now = gs_part[0] / CELLS;
+    float3 now = sum / CELLS;
+    float3 top_now = top_sum / float(top_n);
+    float3 bot_now = bot_sum / float(CELLS - bot_start);
     // (`jump` > 0: a change of more than that factor either way is
     // followed at once, as a new room is.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
     bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
-    // Rises are followed four times slower than falls: night lights coming into
-    // view do not pump the scene.
-    float share = a > b ? 1.0 - pow(max(1.0 - follow, 1e-6), 0.25) : follow;
     // Its fourth part: seconds since the light around last jumped (from
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
-    float3 slow = was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : share) : now;
-    cells[CELLS] = float4(slow, age);
-    // The cells as they are now, brighter than the slow mean, are scaled down
-    // to it (`gather`): the light rises as the slow mean does, and falls at once.
-    stats.Store(SCALE_AT, asuint(min(1.0, max(dot(slow, LUMA), 1e-9) / a)));
+    float blend = jumped ? 1.0 : follow;
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, blend) : now, age);
+    cells[SKY_AT] = float4(was.a > 0.0 ? lerp(cells[SKY_AT].rgb, top_now, blend) : top_now, 1.0);
+    cells[GROUND_AT] = float4(was.a > 0.0 ? lerp(cells[GROUND_AT].rgb, bot_now, blend) : bot_now, 1.0);
 }
 #endif
 
@@ -601,52 +622,31 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
-groupshared float4 gs_pos[64];
-groupshared float4 gs_col[64];
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+[numthreads(8, 2, 1)]
+void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
-    bool valid = at.x < PX && at.y < PY;
-    uint2 qp = min(at.xy, uint2(PX - 1, PY - 1));
-    float3 p = seen(int2((float2(qp) + 0.5) * size / float2(PX, PY)), size);
+    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint base = 0; base < CELLS; base += 64u) {
-        gs_pos[gi] = cells[CELLS + 1 + base + gi];
-        gs_col[gi] = cells[base + gi];
-        GroupMemoryBarrierWithGroupSync();
-        if (valid) {
-            for (uint k = 0; k < 64u; k++) {
-                float4 c = gs_pos[k];
-                float4 cell = gs_col[k];
-                float3 d = c.xyz - p;
-                float dd = dot(d, d);
-                // What a bright cell has above the others' (`mean`) lights only what
-                // is near it (capped at 4x excess so single bright signs don't blow out
-                // adjacent surfaces).
-                float3 L = cell.rgb * (1.0 + min(max(cell.a - 1.0, 0.0), 4.0) * r2 / (dd + r2));
-                float w = c.w / (dd + r2);
-                float3 dir = d / sqrt(dd + 0.25 * r2);
-                whole += w;
-                toward += w * dir;
-                light += w * L;
-                red += w * L.r * dir;
-                green += w * L.g * dir;
-                blue += w * L.b * dir;
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
+    for (uint i = 0; i < CELLS; i++) {
+        float4 c = cells[CELLS + 1 + i];
+        float3 L = cells[i].rgb;
+        float3 d = c.xyz - p;
+        float dd = dot(d, d);
+        float w = c.w / (dd + r2);
+        float3 dir = d / sqrt(dd + 0.25 * r2);
+        whole += w;
+        toward += w * dir;
+        light += w * L;
+        red += w * L.r * dir;
+        green += w * L.g * dir;
+        blue += w * L.b * dir;
     }
-    if (!valid) return;
-    // Scaled to the slow mean while the light rises (`mean`; 0: not yet written).
-    float scale = asfloat(stats.Load(SCALE_AT));
-    scale = scale > 0.0 && scale <= 1.0 ? scale : 1.0;
     whole = max(whole, 1e-6);
-    toward /= whole;
-    whole /= scale;
     light /= whole;
+    toward /= whole;
     uint at0 = (at.y * PX + at.x) * 3;
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
@@ -781,7 +781,40 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    // Sky/ground hemisphere gradient for upward-facing metallic car roofs/hoods & glass.
+    float3 sky_col = cells[SKY_AT].rgb;
+    float3 gnd_col = cells[GROUND_AT].rgb;
+    float3 hemi = ray.y >= 0.0
+        ? lerp(cells[CELLS].rgb, sky_col, smoothstep(0.0, 0.55, ray.y))
+        : lerp(cells[CELLS].rgb, gnd_col, smoothstep(0.0, 0.55, -ray.y));
+    found = lerp(found, hemi, 0.45 * saturate(abs(ray.y) * 1.4));
+    // Quick 4-step screen-space reflection trace so indoor ceilings/lamps/walls
+    // reflect locally instead of leaking outdoor sky on cars & windows.
+    if (ssgi_bounce > 0.0) {
+        float aspect = size.x / max(size.y, 1.0);
+        const float STEPS[4] = { 0.7, 2.0, 5.0, 12.0 };
+        bool hit = false;
+        for (int s = 0; s < 4; s++) {
+            if (hit) continue;
+            float3 rp = c + ray * STEPS[s];
+            if (rp.z <= 0.2) { hit = true; continue; }
+            float2 rndc = float2(rp.x / (rp.z * tan_y * aspect), -rp.y / (rp.z * tan_y));
+            if (abs(rndc.x) > 1.0 || abs(rndc.y) > 1.0) { hit = true; continue; }
+            int2 sp = clamp(int2((rndc * 0.5 + 0.5) * size), int2(0, 0), int2(size) - 1);
+            float hz = seen(sp, size).z;
+            float dz = rp.z - hz;
+            if (dz > 0.05 && dz < max(1.0, STEPS[s] * 0.6) && hz < 900.0) {
+                uint cidx = uint(clamp(sp.y * CY / int(height), 0, CY - 1)) * CX
+                    + uint(clamp(sp.x * CX / int(width), 0, CX - 1));
+                float cz = cells[CELLS + 1 + cidx].z;
+                if (abs(cz - hz) < max(hz * 0.6, 2.0)) {
+                    found = lerp(found, cells[cidx].rgb, saturate(0.55 * ssgi_bounce));
+                }
+                hit = true;
+            }
+        }
+    }
+    found = lerp(found, cells[CELLS].rgb, 0.15) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     // Cap specular firefly bursts from bright sun/lamp glints.
     float f_luma = dot(found, LUMA);
@@ -793,6 +826,51 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
+}
+#endif
+
+#ifdef SH_CLAMP
+RWByteAddressBuffer sh_buf : register(u0);
+float2 unpack_h2(uint packed) {
+    float2 v = float2(f16tof32(packed & 0xFFFFu), f16tof32(packed >> 16));
+    v.x = (isnan(v.x) || isinf(v.x)) ? 0.0 : v.x;
+    v.y = (isnan(v.y) || isinf(v.y)) ? 0.0 : v.y;
+    return v;
+}
+uint pack_h2(float2 v) {
+    v = clamp(v, -65504.0, 65504.0);
+    return (f32tof16(v.x) & 0xFFFFu) | ((f32tof16(v.y) & 0xFFFFu) << 16);
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void sh_clamp(uint3 at : SV_DispatchThreadID) {
+    uint idx = at.x;
+    if (idx >= width) return;
+    uint base = idx * 56u;
+    uint d[14];
+    float2 h[13];
+    float sum_sq = 0.0;
+    [unroll]
+    for (uint i = 0; i < 13; i++) {
+        d[i] = sh_buf.Load(base + i * 4u);
+        h[i] = unpack_h2(d[i]);
+        sum_sq += dot(h[i], h[i]);
+    }
+    d[13] = sh_buf.Load(base + 52u);
+    float h26 = f16tof32(d[13] & 0xFFFFu);
+    h26 = (isnan(h26) || isinf(h26)) ? 0.0 : h26;
+    sum_sq += h26 * h26;
+    float energy = sqrt(sum_sq / 3.0);
+    float cap = max(air * dot(cells[CELLS].rgb, LUMA), 1e-4);
+    if (energy > cap) {
+        float scale = cap / energy;
+        [unroll]
+        for (uint j = 0; j < 13; j++) {
+            sh_buf.Store(base + j * 4u, pack_h2(h[j] * scale));
+        }
+        uint lo = f32tof16(clamp(h26 * scale, -65504.0, 65504.0)) & 0xFFFFu;
+        sh_buf.Store(base + 52u, (d[13] & 0xFFFF0000u) | lo);
+    }
 }
 #endif
 
@@ -810,22 +888,64 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
-    // How open it is (as in beloooo's cd9f78ce).
+    // Two-ring screen-space probe (12 taps total, zero extra cost over prior AO):
+    // - Inner 6 taps: close contact AO (`radius`, creases/corners/under cars).
+    // - Outer 6 taps: wider horizon sky-occlusion (building walls/roofs) +
+    //   short-range SSGI color bounce from nearby lit indoor/outdoor surfaces.
     float open = 1.0;
-    float px = min(radius * size.y / (2.0 * tan_y * c.z), 48.0);
+    float sky_vis = 1.0;
+    float3 ssgi_sum = 0.0;
+    float ssgi_w = 0.0;
+    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
-    if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+    if ((strength > 0.0 || ssgi_bounce > 0.0 || sky_occ > 0.0) && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
-        const int N = 8;
-        for (int i = 0; i < N; i++) {
+        float sky_occ_sum = 0.0;
+        const int NEAR_N = 6;
+        const int FAR_N = 6;
+        float far_r = radius * 7.5;
+        float far_r2 = far_r * far_r;
+        float far_px = min(far_r * size.y / (2.0 * tan_y * c.z), 220.0);
+        for (int i = 0; i < NEAR_N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / NEAR_N) * px);
             float3 v = seen(p + int2(round(o)), size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
+        for (int j = 0; j < FAR_N; j++) {
+            float a = (j + 0.5) * 2.399963 + noise * 6.2831853;
+            float2 o = float2(cos(a), sin(a)) * (sqrt((j + 0.5) / FAR_N) * far_px);
+            int2 qp = clamp(p + int2(round(o)), int2(0, 0), int2(size) - 1);
+            float3 qpos = seen(qp, size);
+            if (qpos.z >= 900.0) continue;
+            float3 v = qpos - c;
+            float vv = dot(v, v);
+            float inv_d = rsqrt(vv + 1e-6);
+            float3 dir = v * inv_d;
+            float ndir = dot(dir, n);
+            if (sky_occ > 0.0 && vv < far_r2 && dir.y > -0.15) {
+                float elev = saturate(dir.y * 0.75 + 0.25) * saturate(ndir + 0.3);
+                sky_occ_sum += elev * saturate(1.0 - vv / far_r2);
+            }
+            if (ssgi_bounce > 0.0 && ndir > 0.08 && vv > 0.04 && vv < 49.0) {
+                uint cidx = uint(clamp(qp.y * CY / int(height), 0, CY - 1)) * CX
+                    + uint(clamp(qp.x * CX / int(width), 0, CX - 1));
+                float cz = cells[CELLS + 1 + cidx].z;
+                if (abs(cz - qpos.z) < max(qpos.z * 0.55, 1.5)) {
+                    float bw = ndir / (0.5 + vv * 0.22);
+                    ssgi_sum += cells[cidx].rgb * bw;
+                    ssgi_w += bw;
+                }
+            }
+        }
+        if (strength > 0.0) {
+            open = saturate(1.0 - strength * 2.0 * sum / NEAR_N);
+        }
+        if (sky_occ > 0.0) {
+            sky_vis = saturate(1.0 - sky_occ * 1.45 * (sky_occ_sum / FAR_N));
+        }
     }
     float3 found;
     if (constant > 0.0) {
@@ -855,17 +975,35 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // Blend in short-range SSGI color bounce (real indoor lamp/wall color transfer).
+    if (ssgi_w > 1e-4 && ssgi_bounce > 0.0) {
+        float3 bounce = (ssgi_sum / ssgi_w) * level * open;
+        found = lerp(found, bounce, saturate(ssgi_bounce * saturate(ssgi_w * 0.45)));
+    }
+    // Depth-aware local radiance at pixel p: detects when the character/surface
+    // is inside a dark building shadow while the rest of the street is sunlit,
+    // without darkening indoor rooms (where global_luma is also low).
+    uint here_idx = uint(clamp(p.y * CY / int(height), 0, CY - 1)) * CX
+        + uint(clamp(p.x * CX / int(width), 0, CX - 1));
+    float here_z = cells[CELLS + 1 + here_idx].z;
+    float local_match = saturate(1.0 - abs(here_z - c.z) / max(c.z * 0.45, 1.5));
+    float local_luma = lerp(dot(all, LUMA), dot(cells[here_idx].rgb, LUMA), local_match);
+    float global_luma = max(dot(cells[CELLS].rgb, LUMA), 1e-4);
+    float shadow_ratio = saturate(local_luma / max(global_luma * 0.65, 1e-4));
+    float sky_term = lerp(0.65, 1.0, sky_vis);
+    float shadow_floor = lerp(1.0, lerp(0.70, 1.0, shadow_ratio), saturate(sky_occ));
+    found *= sky_term * shadow_floor;
     float3 was = unpack(light[p]);
     // Filter magenta, green, or electric-blue garbage probes left by uninitialized/corrupted memory on AMD.
     if (is_garbage_probe(was)) was = 0.0;
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
-    // For `fresh` seconds after the light around jumped (a new room) the
-    // title's leftover counts for no more than the estimate, then up to
-    // `most` times it again: its history holds the place before.
+    // outdoors, not the blocks of other memory. Damp leaked unoccluded sky
+    // probes in building shadows so characters do not glow white in shade.
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
-    float top = max(dot(found, LUMA) * bound, 1e-6);
+    float shadow_damp = lerp(1.0, lerp(0.42, 1.0, shadow_ratio) * lerp(0.55, 1.0, sky_vis), saturate(sky_occ));
+    float effective_most = lerp(1.0, bound, shadow_damp);
+    float top = max(dot(found, LUMA) * effective_most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found * least);
@@ -883,7 +1021,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 3) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
@@ -898,6 +1036,7 @@ struct Pass {
     air: ID3D12PipelineState,
     hold: ID3D12PipelineState,
     hold_f: ID3D12PipelineState,
+    sh_clamp: ID3D12PipelineState,
     reflection: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
@@ -949,6 +1088,7 @@ fn make(
     let air = pipeline("AIR", s!("clear_air"))?;
     let hold = pipeline("HOLD", s!("hold"))?;
     let hold_f = pipeline("HOLDF", s!("hold_f"))?;
+    let sh_clamp = pipeline("SH_CLAMP", s!("sh_clamp"))?;
     let reflection = specular().and_then(|_| {
         pipeline("REFLECT", s!("reflect_light"))
             .inspect_err(|e| tracing::warn!(error = %e, "no ambient reflection pass"))
@@ -965,6 +1105,7 @@ fn make(
         air,
         hold,
         hold_f,
+        sh_clamp,
         reflection,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
@@ -992,25 +1133,13 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
     pass().map(|p| (p.stats.clone(), p.cells.clone()))
 }
 
-fn uav_barrier(list: &HostList) {
-    match list.list.precise() {
-        Some(p) => {
-            let (ran, dirty) = list.since_wait();
-            let stages = ((ran | dirty) & crate::waits::SHADERS) | crate::waits::COMPUTE;
-            // SAFETY: an open list.
-            unsafe { crate::waits::record(p, &crate::waits::after(stages)) };
-            list.waited_mem(stages);
-        }
-        None => {
-            let barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            };
-            // SAFETY: an open list; the barrier names no resource.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
-            list.waited_mem(crate::waits::SHADERS);
-        }
-    }
+fn uav_barrier(list: &ID3D12GraphicsCommandList) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        ..Default::default()
+    };
+    // SAFETY: an open list; the barrier names no resource.
+    unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
 /// Whether the light of a frame has been kept: the estimate has something
@@ -1069,6 +1198,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     {
         return false;
     }
+    if matches!(
+        role,
+        Role::IrradianceSh | Role::PrimarySh | Role::LightMixerSh
+    ) && (constant > 0.0 || sh_cap() == 0.0 || views.size[0] == 0)
+    {
+        return false;
+    }
+    if matches!(role, Role::SkyRadiance | Role::ShadowMask) {
+        return false;
+    }
     let surface = match role {
         Role::Miss => match &pass.reflection {
             Some(p) => p,
@@ -1076,6 +1215,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         },
         Role::Reflected | Role::ReflectedIn => &pass.hold,
         Role::ReflectedAlpha => &pass.hold_f,
+        Role::IrradianceSh | Role::PrimarySh | Role::LightMixerSh => &pass.sh_clamp,
         _ => &pass.raise,
     };
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -1091,8 +1231,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     list.keep(&pass.stats);
     let [strength, radius] = shade();
+    let [ssgi_bounce, sky_occ] = ssgi();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 17];
+    let mut words = [0u32; 19];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -1104,6 +1245,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[15] = least.to_bits();
     let cap_val = match role {
         Role::Reflected | Role::ReflectedAlpha | Role::ReflectedIn => reflect_cap(),
+        Role::IrradianceSh | Role::PrimarySh | Role::LightMixerSh => sh_cap(),
         Role::Alpha => alpha(),
         _ => air(),
     };
@@ -1113,14 +1255,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     words[16] = filter().to_bits();
+    words[17] = ssgi_bounce.to_bits();
+    words[18] = sky_occ.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(list);
+        uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 19, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1129,8 +1273,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            list.ran(crate::waits::COMPUTE);
-            uav_barrier(list);
+            uav_barrier(l);
         };
         match role {
             Role::Radiance => {
@@ -1140,7 +1283,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Miss => {
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 12, 1);
+                run(&pass.gather, 20, 45, 1);
                 run(
                     surface,
                     views.size[0].div_ceil(8),
@@ -1161,10 +1304,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 views.size[1].div_ceil(8),
                 1,
             ),
+            Role::IrradianceSh | Role::PrimarySh | Role::LightMixerSh => run(
+                surface,
+                views.size[0].div_ceil(64).min(65535),
+                1,
+                1,
+            ),
+            Role::SkyRadiance | Role::ShadowMask => unreachable!(),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run(&pass.gather, 20, 45, 1);
                 }
                 run(
                     surface,

@@ -472,7 +472,7 @@ fn make_neutral(slices: u32) -> Option<ID3D12Resource> {
                     Height: 1,
                     DepthOrArraySize: slices as u16,
                     MipLevels: 1,
-                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
@@ -800,6 +800,16 @@ fn standin_target(view: &View) -> Option<(u32, u32, u32, bool)> {
     }
 }
 
+/// Whether PC DXGI `format` is sRGB-encoded (albedo/colour textures).
+/// Binding [`neutral`] (`0x80` texels) as `R8G8B8A8_UNORM_SRGB` for these
+/// decodes to ~0.215 linear (true 50% perceptual mid-grey) instead of ~0.502
+/// linear (which looks pale/washed-out white after tone-mapping), while
+/// linear/normal/YCoCg textures stay `R8G8B8A8_UNORM` (~0.502 = flat normal
+/// and neutral chroma).
+fn is_srgb_format(format: u32) -> bool {
+    matches!(format, 29 | 72 | 75 | 78 | 91 | 93 | 99)
+}
+
 /// Binds [`neutral`] (1-slice `Texture2D`) or [`neutral_array`] (256-slice
 /// `Texture2DArray`) at `at` if `format` reads as colour and `depth` is false.
 /// Returns the bound stand-in resource, or `None` if nothing was written.
@@ -815,11 +825,16 @@ fn neutral_at(
     if depth || !neutral_format(format) {
         return None;
     }
+    let view_format = if is_srgb_format(crate::resource::pc_format(format)) {
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    } else {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    };
     let (texture, desc) = match dimension {
         TEXTURE2D => (
             neutral()?,
             D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format: view_format,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -833,7 +848,7 @@ fn neutral_at(
         TEXTURE2D_ARRAY => (
             neutral_array()?,
             D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format: view_format,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -5155,6 +5170,23 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_inner(index, handle, for_draw, false)
+    }
+
+    /// Rebuilds host slot `index` from the record at `handle` even when the
+    /// slot already holds that record's key (e.g. a placed view whose
+    /// canonical key was reused after memory reuse, `larp` #939 / `514f7b08`).
+    pub(crate) fn remake(&self, index: u32, handle: u64) -> Option<View> {
+        self.mirror_inner(index, handle, false, true)
+    }
+
+    fn mirror_inner(
+        &self,
+        index: u32,
+        handle: u64,
+        for_draw: bool,
+        force_remake: bool,
+    ) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -5177,7 +5209,8 @@ impl HostHeap {
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
         // the opening, profile cpu-1).
-        if tag == VIEW_TAG
+        if !force_remake
+            && tag == VIEW_TAG
             && self
                 .quick
                 .get(index as usize)
@@ -5226,7 +5259,7 @@ impl HostHeap {
             }
             return None;
         };
-        if shown != key {
+        if shown != key || force_remake {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -7706,13 +7739,9 @@ fn write_raw_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_uav_buffer_desc(view)
     } else {
-        null_uav_desc(dimension)
+        null_uav_desc(dimension, unordered_format(view))
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
@@ -7725,13 +7754,97 @@ fn write_raw_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+/// The channel class of a format (`larp` `0b6f1fa2`, `177e776e`).
+enum Channels {
+    /// Float and normalized formats (`FLOAT`, `UNORM`, `SNORM`, sRGB).
+    Float,
+    /// `UINT`.
+    Unsigned,
+    /// `SINT`.
+    Signed,
+}
+
+/// The channel class of a view in the title's `format`. Depth formats are
+/// read as their colour formats and a typeless format as floats; a stencil
+/// plane is unsigned. `None` for no format, and for block-compressed, video
+/// and other formats no unordered or buffer view has.
+fn channels(format: u32) -> Option<Channels> {
+    Some(match crate::resource::pc_format(format) {
+        // UINT, then SINT (as `view_kind`), with the stencil planes.
+        3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62 => Channels::Unsigned,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => Channels::Signed,
+        // The rest of R32G32B32A32 to A8, R9G9B9E5, B5G6R5 to B8G8R8X8,
+        // B4G4R4A4 and the console's 10-bit float colours.
+        1..=65 | 67 | 85..=93 | 115..=117 => Channels::Float,
+        _ => return None,
+    })
+}
+
+/// The format the title names for unordered view `view`: its description's,
+/// or the resource description's for a placed view that names none. `None`
+/// where it names none.
+fn unordered_format(view: &View) -> Option<u32> {
+    let format = match view {
+        View::Unordered(_, _, Some(desc)) => desc[0],
+        View::Placed(true, resource, desc) if desc[0] == 0 => resource[8],
+        View::Placed(true, _, desc) => desc[0],
+        _ => 0,
+    };
+    (format != 0).then_some(format)
+}
+
+/// The format of the null typed unordered view (of a buffer or a texture)
+/// standing for a view in the title's `format`: `R32_FLOAT` where that
+/// format's channels are float or normalized, `R32_UINT` for every other
+/// and for none.
+fn null_uav_format(format: Option<u32>) -> DXGI_FORMAT {
+    match format.and_then(channels) {
+        Some(Channels::Float) => DXGI_FORMAT_R32_FLOAT,
+        _ => DXGI_FORMAT_R32_UINT,
+    }
+}
+
+/// Whether the null unordered buffer view standing for `view` is raw: it is
+/// unless `view` is typed (a format, no stride, not raw). Raw and
+/// structured views are made raw on the host and translated shaders read
+/// untyped buffers through raw handles.
+fn null_uav_buffer_raw(view: &View) -> bool {
+    !matches!(view_elements(view), Some((0, false, format)) if format != 0)
+}
+
+/// The null unordered buffer view standing for `view`, of the kind its own
+/// view would be (`RawBuffer` vs `TypedBuffer`, with matching channel class).
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if null_uav_buffer_raw(view) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: null_uav_format(unordered_format(view)),
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    }
+}
+
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24).
-fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24). Its channels
+/// match the class of `format` (`R32_FLOAT` for float/normalized, `R32_UINT`
+/// otherwise).
+fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: null_uav_format(format),
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };
@@ -7938,20 +8051,59 @@ mod tests {
     /// wind field), and is 2D when the title names none.
     #[test]
     fn null_uavs_keep_the_titles_dimension() {
-        let d = null_uav_desc(Some(8));
+        let d = null_uav_desc(Some(8), None);
         assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
         // SAFETY: the member the dimension names.
         assert_eq!(unsafe { d.Anonymous.Texture3D.WSize }, u32::MAX);
-        let d = null_uav_desc(Some(5));
+        let d = null_uav_desc(Some(5), None);
         assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
         // SAFETY: the member the dimension names.
         assert_eq!(unsafe { d.Anonymous.Texture2DArray.ArraySize }, 1);
-        let dimension = |d| null_uav_desc(d).ViewDimension;
+        let dimension = |d| null_uav_desc(d, None).ViewDimension;
         assert_eq!(dimension(Some(2)), D3D12_UAV_DIMENSION_TEXTURE1D);
         assert_eq!(dimension(Some(4)), D3D12_UAV_DIMENSION_TEXTURE2D);
         assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
         // Multisampled UAVs need a cap; they stay 2D.
         assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
+    }
+
+    #[test]
+    fn null_unordered_views_match_raw_and_channel_class() {
+        let uav = |format, stride, flags| {
+            View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]))
+        };
+        let tex_uav = |format, dim| {
+            View::Unordered(0, 0, Some([format, dim, 0, 0, 0, 0, 0, 0, 0, 0]))
+        };
+        for view in [
+            uav(39, 0, 1),
+            uav(0, 16, 0),
+            View::Unordered(0, 0, None),
+        ] {
+            let d = null_uav_buffer_desc(&view);
+            assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS);
+            assert_eq!(unsafe { d.Anonymous.Buffer.Flags }, D3D12_BUFFER_UAV_FLAG_RAW);
+        }
+        assert_eq!(null_uav_buffer_desc(&uav(2, 0, 0)).Format, DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(null_uav_buffer_desc(&uav(28, 0, 0)).Format, DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(null_uav_buffer_desc(&uav(42, 0, 0)).Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(null_uav_buffer_desc(&uav(43, 0, 0)).Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(
+            null_uav_desc(Some(4), unordered_format(&tex_uav(10, 4))).Format,
+            DXGI_FORMAT_R32_FLOAT
+        );
+        assert_eq!(
+            null_uav_desc(Some(8), unordered_format(&tex_uav(28, 8))).Format,
+            DXGI_FORMAT_R32_FLOAT
+        );
+        assert_eq!(
+            null_uav_desc(Some(4), unordered_format(&tex_uav(42, 4))).Format,
+            DXGI_FORMAT_R32_UINT
+        );
+        assert_eq!(
+            null_uav_desc(Some(4), unordered_format(&tex_uav(0, 4))).Format,
+            DXGI_FORMAT_R32_UINT
+        );
     }
 
     /// Views of one placed texture are told from views of others by the

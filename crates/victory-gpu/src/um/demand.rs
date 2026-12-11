@@ -220,7 +220,7 @@ pub(super) fn window_on_card(at: usize, len: usize) -> bool {
     };
     let first = (at - pool.window) >> pool.grain_shift;
     let end = (at + len - pool.window).div_ceil(pool.grain).min(pool.chunks);
-    (first..end).all(|c| pool.state[c].load(Ordering::Acquire) == ON_CARD)
+    (first..end).any(|c| pool.state[c].load(Ordering::Acquire) == ON_CARD)
 }
 
 pub(super) fn opened(id: usize, window: usize, bytes: u64, grain: usize) {

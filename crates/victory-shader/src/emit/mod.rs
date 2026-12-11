@@ -324,6 +324,40 @@ pub fn cluster_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_CLUSTER_GUEST_LOADS").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_LOOP_EXIT=1`: fold a counted loop's dedicated latch limit check
+/// into the branch that leads to it so lanes leave through the loop's own exit
+/// instead of an early-return abort block (cuts AMD VGPR register pressure and
+/// spills, ported from `larp` `ca64b8f` / `cool_fox`). Part of the translation:
+/// the shader cache keys on it.
+pub fn loop_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_LOOP_EXIT").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_JOIN_EDGES=1`: elide empty forward edge blocks before
+/// `single_latches` so loops whose exits all lead to one join share a single
+/// exit block (cuts AMD VGPR register pressure, ported from `larp` `ca64b8f` /
+/// `cool_fox`). Exact: no instruction moves. Part of the translation: the
+/// shader cache keys on it.
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_JOIN_EDGES").is_some_and(|v| v == "1"))
+}
+
+/// A ceiling on the extent of every ray the title's node tests take
+/// (`VICTORY_RAY_EXTENT_MAX`, a positive finite float in the title's own
+/// units; unset, 0 or anything else: no ceiling), as the bits of an f32, 0
+/// for none. Part of the translation: the shader cache keys on it when set.
+pub fn ray_extent_max() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        crate::envs::var_os("VICTORY_RAY_EXTENT_MAX")
+            .and_then(|v| v.to_str()?.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0, f32::to_bits)
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_CLUSTER_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -944,8 +978,9 @@ pub(crate) fn emit(
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
+    // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
+    // blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
@@ -953,7 +988,7 @@ pub(crate) fn emit(
             let again = widen(c, native, p, &[], crate::envs::var_os("VICTORY_WAVE_WHY").is_some());
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
             }
         }
         other => other,
@@ -972,7 +1007,19 @@ pub(crate) fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    match emit_program(c, native, &p, &st, &io, &res) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
+            lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
+        }
+        r => r,
+    }
+    .map(|(shader, _)| shader)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
+    pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1033,6 +1080,8 @@ fn widen(
             if why {
                 eprintln!("WAVE64-WIDE {} branches taken wave-wide", wide.len());
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         let more: Vec<usize> = lower::branches_around(&st, &needs)
@@ -1047,6 +1096,8 @@ fn widen(
                     wide.len()
                 );
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         wide.extend(more);
@@ -1141,6 +1192,8 @@ fn emit_program(
             || blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS);
     glass_dither::set(glass_dither::applies_to(c.bytes));
     glass_dirt::set(glass_dirt::applies_to(c.bytes));
+    by_hash::set_uint_buffer(by_hash::uint_buffer_of(c.bytes));
+    by_hash::set_shadow_cascade(by_hash::is_shadow_cascade(c.bytes));
     let l = lower::lower_with_exits(
         &lower::Parts {
             native,

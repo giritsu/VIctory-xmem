@@ -17,6 +17,54 @@ pub(crate) struct Code {
 
 const S_NOP: u32 = 0xBF80_0000;
 
+/// First 64 bits of the BLAKE3 digest of `container` (big-endian, matching the
+/// first 16 hex characters of `blake3::hash(container).to_hex()`).
+fn container_id(container: &[u8]) -> u64 {
+    let digest = blake3::hash(container);
+    u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap())
+}
+
+/// Table view `(user_data, table_offset_dwords)` holding a scalar `R32_UINT`
+/// UAV for known shadow and raster tile classifiers (`larp-amd` `526e909b`,
+/// `63ccea5a`, `83b28ca5` + upstream PR #669 cascade shader).
+pub(super) fn uint_buffer_of(container: &[u8]) -> Option<(u8, u32)> {
+    matches!(
+        container_id(container),
+        0x9991_e29f_eaa2_6e3e
+            | 0x6735_3810_417f_6c19
+            | 0x4e9b_58cc_637d_9272
+            | 0x191e_caed_66ee_a3b1
+    )
+    .then_some((4, 480))
+}
+
+/// Whether `container` is the shadow cascade program (PR #669) that also reads
+/// a scalar `R32_UINT` SRV at table 0, dword 40 at offset `0x0a4c`.
+pub(super) fn is_shadow_cascade(container: &[u8]) -> bool {
+    container_id(container) == 0x191e_caed_66ee_a3b1
+}
+
+thread_local! {
+    static UINT_BUFFER: std::cell::Cell<Option<(u8, u32)>> = const { std::cell::Cell::new(None) };
+    static SHADOW_CASCADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn set_uint_buffer(v: Option<(u8, u32)>) {
+    UINT_BUFFER.set(v);
+}
+
+pub(super) fn current_uint_buffer() -> Option<(u8, u32)> {
+    UINT_BUFFER.get()
+}
+
+pub(super) fn set_shadow_cascade(on: bool) {
+    SHADOW_CASCADE.set(on);
+}
+
+pub(super) fn current_shadow_cascade() -> bool {
+    SHADOW_CASCADE.get()
+}
+
 /// FNV-1a (64-bit) of a program's raw GFX10 code bytes.
 pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
@@ -43,39 +91,49 @@ pub(crate) fn replace_code(code: &mut [u8]) {
     }
 }
 
-/// Per-container fingerprint of any [`CODE`] rules that apply to `container`
-/// (0 when none apply). Mixed into the shader cache key so unaffected shaders
-/// keep their cache entries across single-shader rule edits.
+/// Per-container fingerprint of any [`CODE`] or per-container lowering rules
+/// that apply to `container` (0 when none apply). Mixed into the shader cache
+/// key so unaffected shaders keep their cache entries across single-shader
+/// rule edits.
 pub fn rule_key(container: &[u8]) -> u64 {
+    let mut hash = 0u64;
+    let mut any = false;
+    let mut mix = |bytes: &[u8]| {
+        if !any {
+            hash = 0xcbf2_9ce4_8422_2325;
+            any = true;
+        }
+        for &b in bytes {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if let Some((user_data, dword)) = uint_buffer_of(container) {
+        mix(&8u64.to_le_bytes());
+        mix(&u64::from(user_data).to_le_bytes());
+        mix(&dword.to_le_bytes());
+    }
+    if is_shadow_cascade(container) {
+        mix(b"shadow-tile-uint-srv-3");
+    }
     let Ok(c) = crate::dxbc::Container::parse(container) else {
-        return 0;
+        return hash;
     };
     let Some(dxil) = c
         .part(crate::dxbc::FourCC::DXIL)
         .or_else(|| c.part(crate::dxbc::FourCC::ACCC))
     else {
-        return 0;
+        return hash;
     };
     let Ok(programs) = crate::native::native_programs(dxil.data) else {
-        return 0;
+        return hash;
     };
-    let mut hash = 0u64;
-    let mut any = false;
     for p in &programs {
         for rule in code_rules(&p.code) {
-            if !any {
-                hash = 0xcbf2_9ce4_8422_2325;
-                any = true;
-            }
             for v in [rule.from as u64, rule.to as u64, rule.words.len() as u64] {
-                for b in v.to_le_bytes() {
-                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-                }
+                mix(&v.to_le_bytes());
             }
             for &w in rule.words {
-                for b in w.to_le_bytes() {
-                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-                }
+                mix(&w.to_le_bytes());
             }
         }
     }

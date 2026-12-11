@@ -223,6 +223,17 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::cluster_guest_loads() {
             bytes.extend_from_slice(b"bounded guest global load clusters v2");
         }
+        if victory_shader::emit::loop_exit() {
+            bytes.extend_from_slice(b"fold loop exit latch limit check");
+        }
+        if victory_shader::emit::join_edges() {
+            bytes.extend_from_slice(b"skip empty forward edge blocks");
+        }
+        let ceiling = victory_shader::emit::ray_extent_max();
+        if ceiling != 0 {
+            bytes.extend_from_slice(b"ray extent ceiling\0");
+            bytes.extend_from_slice(&ceiling.to_le_bytes());
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

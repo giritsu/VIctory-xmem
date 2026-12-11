@@ -44,6 +44,10 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// Whether this pipeline already lost a draw to `VICTORY_PIPELINE_WAIT_MS`
+    /// once: subsequent asks wait on the full path so an unknown one-time draw
+    /// is never dropped forever.
+    dropped_once: AtomicBool,
     /// When `Some`, this is the quad sample mask variant of `base` and reuses
     /// its graphics state.
     base: Option<Arc<Pending>>,
@@ -73,6 +77,7 @@ impl Pending {
         );
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            dropped_once: AtomicBool::new(false),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -91,6 +96,7 @@ impl Pending {
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
         Pending {
             screen: base.screen,
+            dropped_once: AtomicBool::new(false),
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -148,6 +154,14 @@ impl Pending {
         shaders[ps] = super::coverage_shader(&shaders[ps])?;
         // Keep the original PSO sample mask: hardware intersects it with SV_Coverage.
         HostPipeline::new(&shaders, base.graphics.as_deref(), false)
+    }
+
+    /// Compute, screen-pass, and lasting bake/LUT/decoration pixel pipelines
+    /// must never be budget-dropped by `VICTORY_PIPELINE_WAIT_MS`.
+    fn lasting(&self) -> bool {
+        (self.graphics.is_none() && self.base.is_none())
+            || self.screen
+            || self.shaders.iter().any(|s| s.lasting)
     }
 
     pub(crate) fn without_host() -> Pending {
@@ -523,9 +537,44 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        let frame = crate::frame::current();
+        if !p.lasting()
+            && !p.dropped_once.load(Ordering::Relaxed)
+            && let Some(budget) = pipeline_wait_budget()
+        {
+            wait_with(p, frame, budget, 2, false);
+            if p.made.get().is_none() {
+                // This pipeline has now lost a draw to the short budget once;
+                // the next ask waits on the full path so an unknown one-time
+                // draw can only be lost once, never forever.
+                p.dropped_once.store(true, Ordering::Relaxed);
+            }
+        } else {
+            wait(p, frame);
+        }
     }
     p.made.get()?.as_ref()
+}
+
+fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
+    let ms = raw?.trim().parse::<u64>().ok()?;
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// Opt-in per-frame wait budget (`VICTORY_PIPELINE_WAIT_MS=<ms>`) for
+/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+fn pipeline_wait_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = parse_wait_budget(std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().as_deref());
+        if let Some(d) = budget {
+            tracing::info!(
+                budget_ms = d.as_millis() as u64,
+                "pipelines: graphics pipelines use opt-in per-frame wait budget (VICTORY_PIPELINE_WAIT_MS)"
+            );
+        }
+        budget
+    })
 }
 
 /// Deterministic 32-hex key of the quad sample mask variant of `base_key`.
@@ -666,11 +715,15 @@ fn wait(p: &Pending, frame: u64) {
     } else {
         wait_budget()
     };
+    wait_with(p, frame, budget, usize::from(screen), screen);
+}
+
+fn wait_with(p: &Pending, frame: u64, budget: Duration, bucket: usize, screen: bool) {
     if budget.is_zero() {
         return;
     }
-    static WAITED: [Mutex<Option<Waited>>; 2] = [const { Mutex::new(None) }; 2];
-    let waited_of = &WAITED[usize::from(screen)];
+    static WAITED: [Mutex<Option<Waited>>; 3] = [const { Mutex::new(None) }; 3];
+    let waited_of = &WAITED[bucket];
     let started = Instant::now();
     {
         let mut waited = waited_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -1135,5 +1188,27 @@ mod tests {
         assert!(queue.pop(true, 1).is_none());
         let (p, urgent) = queue.pop(false, 1).unwrap();
         assert!(Arc::ptr_eq(&p, &world) && urgent);
+    }
+
+    #[test]
+    fn parse_wait_budget_handles_opt_in_values() {
+        assert_eq!(parse_wait_budget(None), None);
+        assert_eq!(parse_wait_budget(Some("")), None);
+        assert_eq!(parse_wait_budget(Some("0")), None);
+        assert_eq!(parse_wait_budget(Some(" 0 ")), None);
+        assert_eq!(parse_wait_budget(Some("-5")), None);
+        assert_eq!(parse_wait_budget(Some("invalid")), None);
+        assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
+        assert_eq!(
+            parse_wait_budget(Some(" 12 ")),
+            Some(Duration::from_millis(12))
+        );
+    }
+
+    #[test]
+    fn lasting_pipelines_and_dropped_once_flags() {
+        let compute = Pending::new(Vec::new(), None);
+        assert!(compute.lasting());
+        assert!(!compute.dropped_once.load(Ordering::Relaxed));
     }
 }
